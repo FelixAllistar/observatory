@@ -23,3 +23,6 @@ puffertel build-win   # builds native Windows Observatory.exe into %LOCALAPPDATA
 - `puffertel` — agent-first CLI managing hub, boxes, runs, experiments, views, and reports
 - `docs/NORTH_STAR.md` — end-to-end research harness design
 - `skills/puffertel/SKILL.md` — coding-agent skill for driving `puffertel`
+
+## License
+Source-available: free for personal, academic, and non-commercial research use. Exclusive commercial and hosted-service rights are granted to **FelixAllistar**, **Joseph Suarez**, and **Puffer AI**. See [LICENSE](LICENSE).

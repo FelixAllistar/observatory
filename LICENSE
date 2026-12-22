@@ -1,0 +1,41 @@
+Observatory & PufferTel Source-Available License (Non-Commercial + Named Commercial Grant)
+
+Copyright (c) 2026 FelixAllistar. All rights reserved.
+
+1. Permitted Non-Commercial Use (General Public)
+   Subject to the terms of this License, any person or entity is hereby granted
+   a non-exclusive, worldwide, royalty-free license to copy, run, modify, and
+   distribute this software and its source code solely for personal, academic,
+   educational, or non-commercial research purposes.
+
+   Except as expressly authorized in Section 2, you may NOT:
+   (a) use this software for any commercial purpose;
+   (b) offer, sell, host, or make this software (or any derivative work)
+       available to third parties as a paid or commercial product, SaaS,
+       managed service, or cloud offering; or
+   (c) charge fees for access to, hosting of, or commercial support for
+       this software.
+
+2. Named Commercial Grant (FelixAllistar, Joseph Suarez, and Puffer AI)
+   Notwithstanding Section 1, the following parties — and ONLY the following
+   parties — are hereby granted a perpetual, irrevocable, worldwide,
+   royalty-free, transferable, and sublicensable license to use, copy, modify,
+   distribute, host, sell, commercialize, and offer paid or commercial products
+   and services built on or incorporating this software and any derivative works:
+   - FelixAllistar (the Author / Copyright Holder)
+   - Joseph Suarez
+   - Puffer AI (including its affiliates, subsidiaries, and successors in interest)
+
+3. Attribution & Notice
+   Any redistribution of the source code or binary forms, with or without
+   modification, must retain the above copyright notice, this list of
+   conditions, and the following disclaimer.
+
+4. Disclaimer of Warranty & Limitation of Liability
+   THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHOR OR COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING
+   FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+   DEALINGS IN THE SOFTWARE.
