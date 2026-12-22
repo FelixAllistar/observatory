@@ -500,6 +500,9 @@ type Route is Data:
     Boxes{}
     BoxesAdd{}
     BoxesRemove{}
+    ViewSpec{}
+    Report{}
+    Experiments{}
     Series{}
     Latest{}
     Checkpoints{}
@@ -517,6 +520,9 @@ def route_id(+s: String) -> Route:
     Bool.pick(Route, String.eq(s, "GET /api/boxes"), Boxes{},
     Bool.pick(Route, String.eq(s, "POST /api/boxes/add"), BoxesAdd{},
     Bool.pick(Route, String.eq(s, "POST /api/boxes/remove"), BoxesRemove{},
+    Bool.pick(Route, String.eq(s, "GET /api/view"), ViewSpec{},
+    Bool.pick(Route, String.eq(s, "GET /api/report"), Report{},
+    Bool.pick(Route, String.eq(s, "GET /api/experiments"), Experiments{},
     Bool.pick(Route, String.eq(s, "GET /api/series"), Series{},
     Bool.pick(Route, String.eq(s, "GET /api/eval/latest"), Latest{},
     Bool.pick(Route, String.eq(s, "GET /api/checkpoints"), Checkpoints{},
@@ -527,7 +533,7 @@ def route_id(+s: String) -> Route:
     Bool.pick(Route, String.eq(s, "POST /auth/logout"), Logout{},
     Bool.pick(Route, String.eq(s, "GET /auth/login"), Link{},
     Bool.pick(Route, String.eq(s, "POST /auth/login"), Login{},
-        Unknown{}))))))))))))))
+        Unknown{})))))))))))))))))
 
 def box_row_fields(+name: String, q: String & String) -> String:
     (uri, key) = q
@@ -580,6 +586,75 @@ def add_box_api(body: W.Bytes) -> IO(Reply):
         r : Res(Output) <- Process.run(home ++ "/.local/bin/puffertel", argv(full), "", 4096, 15000)
         box_cli_reply(r)
 
+def load_or(b: W.Bytes, next: IO(W.Bytes)) -> IO(W.Bytes):
+    match b:
+        case Nil{}:
+            next
+        case Con{c, t}:
+            IO.pure(W.Bytes, c <> t)
+
+def load_first(paths: Args) -> IO(W.Bytes):
+    match paths:
+        case Nil{}:
+            IO.pure(W.Bytes, [])
+        case Con{p, t}:
+            do IO<W.Bytes>:
+                b : W.Bytes <- load(p, 0, 262144)
+                load_or(b, load_first(t))
+
+def safe_key(+s: String) -> Bool:
+    Bool.not(String.is_empty(s)) && Sec.is_safe_rel_path(s) && Bool.not(String.contains(s, "/"))
+
+def opt_path(ok: Bool, p: String, +tail: Args) -> Args:
+    Bool.pick(Args, ok, p <> tail, tail)
+
+def serve_json_or_empty(b: W.Bytes) -> IO(Reply):
+    match b:
+        case Nil{}:
+            answer(json(200, "", "{}"))
+        case Con{c, t}:
+            answer(json(200, "", W.text(c <> t)))
+
+def serve_report(b: W.Bytes) -> IO(Reply):
+    match b:
+        case Nil{}:
+            answer(json(200, "", "{\"text\":\"\"}"))
+        case Con{c, t}:
+            answer(json(200, "", "{\"text\":" ++ W.quote(W.text(c <> t)) ++ "}"))
+
+def get_view_spec(+q: W.Fields) -> IO(Reply):
+    +run_id = W.get(q, "run")
+    +run_hash = W.get(q, "hash")
+    +env_name = W.get(q, "env")
+    do IO<Reply>:
+        +home : String <- env("HOME", ".")
+        +base : String = home ++ "/.config/puffertel/views"
+        p4 : Args = [base ++ "/global.json"]
+        p3 : Args = opt_path(safe_key(env_name), base ++ "/envs/" ++ env_name ++ ".json", p4)
+        p2 : Args = opt_path(safe_key(run_hash), base ++ "/runs/" ++ run_hash ++ ".json", p3)
+        p1 : Args = opt_path(safe_key(run_id), base ++ "/runs/" ++ run_id ++ ".json", p2)
+        b : W.Bytes <- load_first(p1)
+        serve_json_or_empty(b)
+
+def get_report(+q: W.Fields) -> IO(Reply):
+    +run_id = W.get(q, "run")
+    +run_hash = W.get(q, "hash")
+    do IO<Reply>:
+        +home : String <- env("HOME", ".")
+        +base : String = home ++ "/.local/share/puffertel/data/reports"
+        p4 : Args = opt_path(safe_key(run_hash), base ++ "/" ++ run_hash ++ ".md", [])
+        p3 : Args = opt_path(safe_key(run_id), base ++ "/" ++ run_id ++ ".md", p4)
+        p2 : Args = opt_path(safe_key(run_hash), base ++ "/" ++ run_hash ++ ".json", p3)
+        p1 : Args = opt_path(safe_key(run_id), base ++ "/" ++ run_id ++ ".json", p2)
+        b : W.Bytes <- load_first(p1)
+        serve_report(b)
+
+def get_experiments() -> IO(Reply):
+    do IO<Reply>:
+        home : String <- env("HOME", ".")
+        b : W.Bytes <- load(home ++ "/.local/share/puffertel/data/experiments.json", 0, 262144)
+        serve_json_or_empty(b)
+
 def remove_box_api(body: W.Bytes) -> IO(Reply):
     +name = String.trim(W.str(W.field(W.json(W.text(body)), "name")))
     do IO<Reply>:
@@ -607,6 +682,12 @@ def serve_api(rs: S.Runs, keys: W.Fields, +r: S.Run, +q: W.Fields, range: String
             add_box_api(body)
         case BoxesRemove{}:
             remove_box_api(body)
+        case ViewSpec{}:
+            get_view_spec(q)
+        case Report{}:
+            get_report(q)
+        case Experiments{}:
+            get_experiments()
         case Series{}:
             answer(binary(200, S.series(rs, q)))
         case Latest{}:

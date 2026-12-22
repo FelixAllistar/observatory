@@ -290,7 +290,7 @@ fn fmt_uptime(secs: f32) -> String {
         format!("{s}s")
     }
 }
-fn vitals_strip(s: &State, w: f32) -> El {
+pub fn vitals_strip(s: &State, w: f32) -> El {
     let mut bar = rect(w, 40., PANEL, 0.).child(rule(w, 1.).absolute(0., 39.));
     let Some(r) = s.data.runs.iter().find(|r| id(r) == s.data.focus) else {
         return bar.child(label("Select or restore a run to view live vitals", 13., MUTED).absolute(18., 12.));
@@ -420,17 +420,12 @@ fn vitals_strip(s: &State, w: f32) -> El {
     }
     bar
 }
-pub fn overview(s: &State, runs: &[usize], layer: &mut Vec<El>, w: f32, height: f32) -> El {
-    let strip_h = 40.;
-    let hero = ((height - strip_h) * 0.48).round();
-    let wall_y = strip_h + hero;
+pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
     let mut view = el()
         .size(w, height)
-        .child(vitals_strip(s, w).absolute(0., 0.))
-        .child(plots::curves(s, runs, layer, w, hero).absolute(0., strip_h))
-        .child(rect(w, 46., PANEL, 0.).absolute(0., wall_y))
-        .child(rule(w, 1.).absolute(0., wall_y))
-        .child(label("Metrics", 15., WHITE).absolute(18., wall_y + 13.));
+        .child(rect(w, 46., PANEL, 0.).absolute(0., 0.))
+        .child(rule(w, 1.).absolute(0., 0.))
+        .child(label("Metrics", 15., WHITE).absolute(18., 13.));
     let mut x = 84.;
     for (i, t) in GROUPS.iter().enumerate() {
         let width = 18. + t.len() as f32 * 7.;
@@ -438,7 +433,7 @@ pub fn overview(s: &State, runs: &[usize], layer: &mut Vec<El>, w: f32, height: 
             link(t, width, s.wall.filter == i)
                 .key(format!("group-{t}"))
                 .on_press(move |s: &mut State| s.wall.filter = i)
-                .absolute(x, wall_y + 8.),
+                .absolute(x, 8.),
         );
         x += width;
     }
@@ -459,7 +454,7 @@ pub fn overview(s: &State, runs: &[usize], layer: &mut Vec<El>, w: f32, height: 
                 .color(c(WHITE))
                 .placeholder("Search metrics…", c(MUTED))
                 .on_edit(|s: &mut State| &mut s.wall.search)
-                .absolute(search_x, wall_y + 10.),
+                .absolute(search_x, 10.),
         );
     }
     let env_pin = env_k.clone();
@@ -482,7 +477,7 @@ pub fn overview(s: &State, runs: &[usize], layer: &mut Vec<El>, w: f32, height: 
                 s.wall.toggle_pin(&env_pin, &k);
                 s.save_prefs();
             })
-            .absolute(end - 111., wall_y + 8.),
+            .absolute(end - 111., 8.),
         )
         .child(
             action(
@@ -500,7 +495,7 @@ pub fn overview(s: &State, runs: &[usize], layer: &mut Vec<El>, w: f32, height: 
                 s.wall.toggle_hidden(&env_hide, &k);
                 s.save_prefs();
             })
-            .absolute(end - 58., wall_y + 8.),
+            .absolute(end - 58., 8.),
         );
     if has_hidden {
         view = view.child(
@@ -509,7 +504,7 @@ pub fn overview(s: &State, runs: &[usize], layer: &mut Vec<El>, w: f32, height: 
                     s.wall.clear_hidden(&env_show);
                     s.save_prefs();
                 })
-                .absolute(w - 90., wall_y + 8.),
+                .absolute(w - 90., 8.),
         );
     }
     let q = s.wall.search.text.trim().to_lowercase();
@@ -523,7 +518,7 @@ pub fn overview(s: &State, runs: &[usize], layer: &mut Vec<El>, w: f32, height: 
         .collect();
     let cols = 4;
     let width = w / cols as f32;
-    let available = height - wall_y - 46.;
+    let available = (height - 46.).max(40.);
     if s.data.focus.is_empty() && runs.is_empty() {
         let msg = if !s.selection.hidden.is_empty() {
             "All runs are hidden — click Restore in the sidebar"
@@ -534,10 +529,10 @@ pub fn overview(s: &State, runs: &[usize], layer: &mut Vec<El>, w: f32, height: 
             el().size(w, available)
                 .center()
                 .child(label(msg, 14., MUTED))
-                .absolute(0., wall_y + 46.),
+                .absolute(0., 46.),
         );
     }
-    let h = available / 3.;
+    let h = (available / 3.).max(76.);
     let mut grid = scroll("metric-wall", w, available);
     for chunk in keys.chunks(cols) {
         let mut row = el().size(w, h);
@@ -568,5 +563,5 @@ pub fn overview(s: &State, runs: &[usize], layer: &mut Vec<El>, w: f32, height: 
         }
         grid = grid.child(row);
     }
-    view.child(grid.absolute(0., wall_y + 46.))
+    view.child(grid.absolute(0., 46.))
 }

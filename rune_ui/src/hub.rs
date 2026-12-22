@@ -16,6 +16,8 @@ pub struct Data {
     pub focus: String,
     pub checkpoints: Vec<Value>,
     pub frame: Vec<u8>,
+    pub report: String,
+    pub view_spec: Option<Value>,
     pub metric: String,
 }
 fn now_unix_secs() -> f64 {
@@ -443,9 +445,32 @@ impl Hub {
             .or_else(|| runs.iter().find(|r| selection.visible(r)))
         {
             let hash = id(r);
+            let run_id = field(r, "run_id");
+            let env_name = field(r, "env");
             data.focus = hash.into();
+            if tab == 0 {
+                let vpath = format!(
+                    "/api/view?env={}&run={}&hash={}",
+                    encode(env_name),
+                    encode(run_id),
+                    encode(hash)
+                );
+                if let Ok(v) = self.json(&vpath).await {
+                    if v["root"].is_object() {
+                        data.view_spec = Some(v);
+                    }
+                }
+            }
             if tab == 3 {
                 data.frame = self.get(&format!("/api/eval/latest?run={hash}")).await?;
+                let rpath = format!(
+                    "/api/report?run={}&hash={}",
+                    encode(run_id),
+                    encode(hash)
+                );
+                if let Ok(v) = self.json(&rpath).await {
+                    data.report = v["text"].as_str().unwrap_or_default().to_owned();
+                }
             }
             if tab >= 3 {
                 data.checkpoints =

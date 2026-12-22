@@ -40,6 +40,21 @@ puffertel clear-demo
 # Launch Observatory (Windows .exe on WSL2) or rebuild Windows .exe after UI edits
 puffertel rune
 puffertel build-win
+
+# Hierarchical ViewSpec IR dashboards (hot-reloaded by Observatory with zero recompile)
+puffertel view init                                       # write default global/craftax/nethack specs
+puffertel view list                                       # list installed specs
+puffertel view set global|env:<NAME>|run:<ID> <file.json> # override dashboard layout at any level
+
+# Experiment DAG (Define -> Branch -> Update -> Inspect)
+puffertel exp add <ID> --env <ENV> [--parent <PARENT>] [--run <RUN_ID>] [--hypothesis "..."]
+puffertel exp update <ID> [--status active|done|abandoned] [--run <RUN_ID>] [--result "..."] [--note "..."]
+puffertel exp list [--env <ENV>]
+puffertel exp tree [--env <ENV>]
+
+# Extensible Autopsy / Eval Report hook (rendered in Observatory's Live Eval tab)
+puffertel report attach <run_id_or_hash> <report.json|md>
+puffertel report show <run_id_or_hash>
 ```
 
 ## Quick Verification

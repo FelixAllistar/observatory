@@ -52,55 +52,6 @@ pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
             }
             x += width;
         }
-        let starting = !s.error.is_empty() && hub::hub_starting();
-        let status = if !s.live {
-            "Paused"
-        } else if s.error.is_empty() {
-            "Live"
-        } else if starting {
-            "Starting hub…"
-        } else {
-            "Offline"
-        };
-        let indicator = if starting {
-            live_spinner(10.).absolute(0., 16.)
-        } else {
-            rect(7., 7., if status == "Live" { 0x6cc7a5 } else { MUTED }, 4.).absolute(0., 18.)
-        };
-        bar = bar.child(
-            el().size(214., 42.)
-                .no_window_drag()
-                .hover_brightness(1.4)
-                .child(indicator)
-                .child(
-                    label(
-                        if starting {
-                            status.to_owned()
-                        } else {
-                            format!("{status} · {}", s.host)
-                        },
-                        13.,
-                        if starting { MINT } else { MUTED },
-                    )
-                    .w(194.)
-                    .truncate_fade()
-                    .absolute(16., 12.),
-                )
-                .on_press(|s: &mut State| {
-                    s.live = !s.live;
-                    if s.live {
-                        s.refresh()
-                    }
-                })
-                .absolute(
-                    w - if cfg!(target_arch = "wasm32") {
-                        214.
-                    } else {
-                        314.
-                    },
-                    0.,
-                ),
-        );
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

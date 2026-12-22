@@ -360,6 +360,7 @@ pub type CurveKey = (
     String,
     String,
     String,
+    String,
     u32,
     bool,
     bool,
@@ -374,8 +375,8 @@ pub struct Curves {
     full_x: Range,
     x: Range,
     y: Range,
-    // (label, color, samples: [x, lo/p25, hi/p75, mean/med], is_iqr)
-    hover: Vec<(String, u32, Vec<Sample>, bool)>,
+    // (label, optional run_hash for click-to-focus, color, samples: [x, lo/p25, hi/p75, mean/med], is_iqr)
+    hover: Vec<(String, Option<String>, u32, Vec<Sample>, bool)>,
 }
 
 fn build_curves(s: &State, runs: &[usize], width: f32, height: f32) -> Curves {
@@ -450,7 +451,8 @@ fn build_curves(s: &State, runs: &[usize], width: f32, height: f32) -> Curves {
     for (i, (name, g)) in groups.iter().enumerate() {
         let col = color(i, g[0].0);
         let ink = c(col);
-        for (_, line) in g {
+        for (r_val, line) in g {
+            let is_focus = !s.grouped && id(r_val) == s.data.focus;
             let path = line.iter().map(|p| xy(p[0], p[3])).collect::<Vec<_>>();
             if path.len() == 1 {
                 let [a, b] = path[0];
@@ -458,8 +460,20 @@ fn build_curves(s: &State, runs: &[usize], width: f32, height: f32) -> Curves {
             } else {
                 // Rune tessellates translucent polylines every paint. Separate
                 // segments use its analytic GPU line primitive at any opacity.
-                let stroke = if g.len() > 1 { 1. } else { 1.6 };
-                let tint = ink.alpha(if g.len() > 1 { 0.46 } else { 0.8 });
+                let stroke = if is_focus {
+                    2.2
+                } else if g.len() > 1 {
+                    1.0
+                } else {
+                    1.35
+                };
+                let tint = ink.alpha(if is_focus {
+                    1.0
+                } else if g.len() > 1 {
+                    0.46
+                } else {
+                    0.68
+                });
                 for pair in path.windows(2) {
                     shape = shape.segment(pair[0], pair[1], stroke, rune::LineCap::Round, tint);
                 }
@@ -511,20 +525,19 @@ fn build_curves(s: &State, runs: &[usize], width: f32, height: f32) -> Curves {
                 shape = shape.stroke(band.iter().map(|v| v[2]).collect::<Vec<_>>(), 1.85, ink);
             }
         }
-        if hover.len() < 12 {
-            let name = if s.grouped {
-                *name
-            } else {
-                field(g[0].0, "run_id")
-            };
-            let is_iqr = s.grouped && g.len() > 1;
-            let samples = if is_iqr {
-                medians
-            } else {
-                g[0].1.clone()
-            };
-            hover.push((name.to_owned(), col, samples, is_iqr));
-        }
+        let name = if s.grouped {
+            *name
+        } else {
+            field(g[0].0, "run_id")
+        };
+        let run_hash = (!s.grouped).then(|| id(g[0].0).to_owned());
+        let is_iqr = s.grouped && g.len() > 1;
+        let samples = if is_iqr {
+            medians
+        } else {
+            g[0].1.clone()
+        };
+        hover.push((name.to_owned(), run_hash, col, samples, is_iqr));
     }
     panel = panel.child(
         el().size(width, h)
@@ -557,6 +570,7 @@ fn lines(s: &State, runs: &[usize], mut panel: El, width: f32, height: f32) -> E
         } else {
             String::new()
         },
+        s.data.focus.clone(),
         s.ema.to_bits(),
         s.grouped,
         s.bands,
@@ -580,13 +594,13 @@ fn lines(s: &State, runs: &[usize], mut panel: El, width: f32, height: f32) -> E
         let mut hover = plot
             .hover
             .iter()
-            .filter_map(|(name, col, series, is_iqr)| {
+            .filter_map(|(name, hash, col, series, is_iqr)| {
                 let pt = at(series, x.at(mx / width))?;
                 let py = (1. - plot.y.frac(pt[3])) * h;
-                Some((name, *col, pt, *is_iqr, (my - py).abs(), py))
+                Some((name, hash, *col, pt, *is_iqr, (my - py).abs(), py))
             })
             .collect::<Vec<_>>();
-        hover.sort_by(|a, b| a.4.total_cmp(&b.4));
+        hover.sort_by(|a, b| a.5.total_cmp(&b.5));
         let rows_n = hover.len().min(10);
         let tip_w = 286.;
         let height = 56. + 22. * rows_n as f32;
@@ -603,7 +617,7 @@ fn lines(s: &State, runs: &[usize], mut panel: El, width: f32, height: f32) -> E
                     .absolute(10., 26.),
             );
         panel = panel.child(rect(1., h, MUTED, 0.).absolute(L + mx, top));
-        for (i, (name, col, pt, is_iqr, _, py)) in hover.iter().take(rows_n).enumerate() {
+        for (i, (name, _hash, col, pt, is_iqr, _, py)) in hover.iter().take(rows_n).enumerate() {
             let closest = i == 0;
             let row_y = 48. + i as f32 * 22.;
             let band_txt = if (pt[2] - pt[1]).abs() > 1e-6 {
@@ -691,20 +705,42 @@ fn lines(s: &State, runs: &[usize], mut panel: El, width: f32, height: f32) -> E
                 false
             })
             .on_drag(move |s: &mut State, d, tx| {
-                if !s.curve_zoom.is_zoomed() {
-                    return;
-                }
                 if d.phase == rune::Phase::Down {
-                    s.curve_pan = s
-                        .index
-                        .plots
-                        .borrow()
-                        .curves
-                        .current()
-                        .map(|p| (p.x.0, p.x.1));
+                    if s.curve_zoom.is_zoomed() {
+                        s.curve_pan = s
+                            .index
+                            .plots
+                            .borrow()
+                            .curves
+                            .current()
+                            .map(|p| (p.x.0, p.x.1));
+                    }
                     return;
                 }
-                if d.phase == rune::Phase::Up || d.cancelled {
+                if d.phase == rune::Phase::Up && !d.cancelled {
+                    s.curve_pan = None;
+                    let moved = (d.x - d.start_x).hypot(d.y - d.start_y);
+                    if moved <= 4.0 {
+                        let target = s.index.plots.borrow().curves.current().and_then(|p| {
+                            let x_val = p.x.at(d.x / width);
+                            p.hover
+                                .iter()
+                                .filter_map(|(_, hash, _, series, _)| {
+                                    let hash = hash.as_ref()?;
+                                    let pt = at(series, x_val)?;
+                                    let py = (1. - p.y.frac(pt[3])) * h;
+                                    Some((hash.clone(), (d.y - py).abs()))
+                                })
+                                .min_by(|a, b| a.1.total_cmp(&b.1))
+                                .map(|(h, _)| h)
+                        });
+                        if let Some(hash) = target {
+                            s.focus(&hash);
+                        }
+                    }
+                    return;
+                }
+                if d.cancelled {
                     s.curve_pan = None;
                     return;
                 }

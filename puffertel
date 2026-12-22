@@ -298,6 +298,216 @@ PY
             fi
         done < "$boxes"
         ;;
+    view)
+        sub=${2:-help}
+        views="$conf/views"
+        mkdir -p "$views/envs" "$views/runs"
+        case "$sub" in
+            init)
+                python3 - "$views" <<'PY'
+import json, os, sys
+views = sys.argv[1]
+specs = {
+    os.path.join(views, "global.json"): {
+        "schemaVersion": 1, "name": "Global", "scope": "global",
+        "root": {"type": "col", "children": [
+            {"type": "vitals", "height": 40},
+            {"type": "hero_chart", "weight": 0.48},
+            {"type": "metric_wall", "weight": 0.52},
+        ]}
+    },
+    os.path.join(views, "envs", "craftax.json"): {
+        "schemaVersion": 1, "name": "Craftax", "scope": "env:craftax",
+        "root": {"type": "col", "children": [
+            {"type": "vitals", "height": 40},
+            {"type": "hero_chart", "weight": 0.44},
+            {"type": "row", "height": 96, "children": [
+                {"type": "metric_group", "title": "Progression", "cols": 3, "metrics": [
+                    {"key": "env/score", "label": "score"},
+                    {"key": "env/achievement_rate", "label": "ach"},
+                    {"key": "env/episode_length", "label": "ep_len"},
+                    {"key": "env/floor_5_troll_mines", "label": "F5"},
+                    {"key": "env/floor_6_fire_realm", "label": "F6"},
+                    {"key": "env/floor_7_ice_realm", "label": "F7"},
+                ]},
+                {"type": "metric_group", "title": "Losses & Perf", "cols": 3, "metrics": [
+                    {"key": "loss/policy", "label": "policy"},
+                    {"key": "loss/value", "label": "value"},
+                    {"key": "loss/entropy", "label": "ent"},
+                    {"key": "perf/rollout", "label": "roll", "unit": "s"},
+                    {"key": "perf/train", "label": "train", "unit": "s"},
+                    {"key": "SPS", "label": "SPS"},
+                ]},
+            ]},
+            {"type": "metric_wall", "weight": 0.56},
+        ]}
+    },
+    os.path.join(views, "envs", "nethack.json"): {
+        "schemaVersion": 1, "name": "NetHack", "scope": "env:nethack",
+        "root": {"type": "col", "children": [
+            {"type": "vitals", "height": 40},
+            {"type": "hero_chart", "weight": 0.44},
+            {"type": "row", "height": 96, "children": [
+                {"type": "metric_group", "title": "Dungeon", "cols": 3, "metrics": [
+                    {"key": "env/score", "label": "score"},
+                    {"key": "env/max_depth", "label": "depth"},
+                    {"key": "env/episode_length", "label": "turns"},
+                    {"key": "env/episode_return", "label": "ret"},
+                    {"key": "env/buys", "label": "buys"},
+                    {"key": "SPS", "label": "SPS"},
+                ]},
+                {"type": "metric_group", "title": "Losses & Perf", "cols": 3, "metrics": [
+                    {"key": "loss/policy", "label": "policy"},
+                    {"key": "loss/value", "label": "value"},
+                    {"key": "loss/entropy", "label": "ent"},
+                    {"key": "perf/rollout", "label": "roll", "unit": "s"},
+                    {"key": "perf/train", "label": "train", "unit": "s"},
+                    {"key": "uptime", "label": "up", "unit": "s"},
+                ]},
+            ]},
+            {"type": "metric_wall", "weight": 0.56},
+        ]}
+    },
+}
+for p, obj in specs.items():
+    if not os.path.exists(p):
+        with open(p, "w") as f:
+            json.dump(obj, f, indent=2)
+        print("Created", p)
+    else:
+        print("Exists ", p)
+PY
+                ;;
+            set)
+                scope=${3:-}; src=${4:-}
+                [[ -n $scope && -f $src ]] || { echo "Usage: puffertel view set <global|env:NAME|run:ID> <file.json>" >&2; exit 2; }
+                python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$src"
+                if [[ $scope == global ]]; then
+                    dest="$views/global.json"
+                elif [[ $scope == env:* ]]; then
+                    dest="$views/envs/${scope#env:}.json"
+                elif [[ $scope == run:* ]]; then
+                    dest="$views/runs/${scope#run:}.json"
+                else
+                    echo "Scope must be global, env:<name>, or run:<id>" >&2; exit 2
+                fi
+                cp -f "$src" "$dest"
+                echo "Installed ViewSpec -> $dest"
+                ;;
+            list)
+                find "$views" -type f -name '*.json' | sort
+                ;;
+            *)
+                echo "Usage: puffertel view init | list | set <global|env:NAME|run:ID> <file.json>" >&2
+                ;;
+        esac
+        ;;
+    exp)
+        shift
+        python3 - "$data/experiments.json" "$@" <<'PY'
+import argparse, json, os, sys, time
+path = sys.argv[1]
+db = json.load(open(path)) if os.path.exists(path) else {"experiments": []}
+exps = db.setdefault("experiments", [])
+
+def save():
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(db, f, indent=2)
+    os.replace(tmp, path)
+
+p = argparse.ArgumentParser(prog="puffertel exp")
+sp = p.add_subparsers(dest="cmd", required=True)
+a = sp.add_parser("add")
+a.add_argument("id")
+a.add_argument("--env", required=True)
+a.add_argument("--parent", default="")
+a.add_argument("--run", default="")
+a.add_argument("--hypothesis", default="")
+a.add_argument("--status", default="active")
+u = sp.add_parser("update")
+u.add_argument("id")
+u.add_argument("--status")
+u.add_argument("--run")
+u.add_argument("--result")
+u.add_argument("--note")
+l = sp.add_parser("list")
+l.add_argument("--env", default="")
+t = sp.add_parser("tree")
+t.add_argument("--env", default="")
+args = p.parse_args(sys.argv[2:])
+
+if args.cmd == "add":
+    exps = [e for e in exps if e["id"] != args.id]
+    exps.append({
+        "id": args.id, "env": args.env, "parent": args.parent,
+        "run": args.run, "hypothesis": args.hypothesis, "status": args.status,
+        "result": "", "notes": [], "updated_unix": int(time.time()),
+    })
+    db["experiments"] = exps
+    save()
+    print(f"Added experiment {args.id} ({args.env})")
+elif args.cmd == "update":
+    hit = next((e for e in exps if e["id"] == args.id), None)
+    if not hit:
+        sys.exit(f"Experiment not found: {args.id}")
+    if args.status: hit["status"] = args.status
+    if args.run: hit["run"] = args.run
+    if args.result: hit["result"] = args.result
+    if args.note: hit.setdefault("notes", []).append(args.note)
+    hit["updated_unix"] = int(time.time())
+    save()
+    print(f"Updated {args.id} [{hit['status']}]")
+elif args.cmd == "list":
+    for e in exps:
+        if args.env and e["env"] != args.env: continue
+        par = f" <- {e['parent']}" if e.get("parent") else ""
+        print(f"{e['id']:28s} [{e['status']:9s}] env={e['env']:10s} run={e.get('run','')}{par}")
+elif args.cmd == "tree":
+    rows = [e for e in exps if not args.env or e["env"] == args.env]
+    by_par = {}
+    ids = {e["id"] for e in rows}
+    for e in rows:
+        par = e.get("parent", "") if e.get("parent", "") in ids else ""
+        by_par.setdefault(par, []).append(e)
+    def show(pid, ind=""):
+        for e in by_par.get(pid, []):
+            res = f" -> {e['result']}" if e.get("result") else ""
+            print(f"{ind}{e['id']} [{e['status']}] ({e.get('run') or e['env']}){res}")
+            show(e["id"], ind + "  └─ ")
+    show("")
+PY
+        ;;
+    report)
+        sub=${2:-help}
+        rdir="$data/reports"
+        mkdir -p "$rdir"
+        case "$sub" in
+            attach)
+                run_key=${3:-}; src=${4:-}
+                [[ -n $run_key && -f $src ]] || { echo "Usage: puffertel report attach <run_id_or_hash> <file.json|md|txt>" >&2; exit 2; }
+                ext="md"
+                [[ $src == *.json ]] && ext="json"
+                dest="$rdir/${run_key}.${ext}"
+                cp -f "$src" "$dest"
+                echo "Attached report -> $dest"
+                ;;
+            show)
+                run_key=${3:-}
+                for ext in json md; do
+                    if [[ -f "$rdir/${run_key}.${ext}" ]]; then
+                        cat "$rdir/${run_key}.${ext}"
+                        exit 0
+                    fi
+                done
+                echo "No report attached for $run_key" >&2
+                exit 1
+                ;;
+            *)
+                echo "Usage: puffertel report attach <run_id_or_hash> <file> | show <run_id_or_hash>" >&2
+                ;;
+        esac
+        ;;
     token)
         printf 'Admin token %s\nRead link %s/auth/login?token=%s\n' "$token" "$url" "$read"
         ;;
@@ -320,7 +530,7 @@ PY
         exec "$bin" "$@"
         ;;
     *)
-        echo "puffertel start|stop|status|logs|demo|clear-demo|delete-run|gui|rune|web|boxes|token|share"
+        echo "puffertel start|stop|status|logs|demo|clear-demo|delete-run|gui|rune|build-win|web|boxes|view|exp|report|token|share"
         echo "puffertel add-box NAME USER@HOST PORT /REMOTE/PUF [KEY] | remove-box NAME"
         echo "puffertel --agent HUB_URL --box NAME --puf-dir DIR --admin-token TOKEN"
         ;;

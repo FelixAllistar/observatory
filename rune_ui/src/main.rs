@@ -13,6 +13,7 @@ mod prefs;
 mod runs;
 mod tables;
 mod theme;
+mod viewspec;
 mod wall;
 
 use hub::*;
@@ -721,7 +722,31 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             selected.len()
         );
         let boxes_label = format!("{} {box_word}", s.data.boxes);
+        let boxes_w = boxes_label.len() as f32 * 7.4 + 14.;
         let boxes_x = 17. + stats.len() as f32 * 7.2 + 6.;
+        let starting = !s.error.is_empty() && hub::hub_starting();
+        let status_txt = if !s.live {
+            "Paused"
+        } else if s.error.is_empty() {
+            "Live"
+        } else if starting {
+            "Starting hub…"
+        } else {
+            "Offline"
+        };
+        let status_w = status_txt.len() as f32 * 7.2 + 24.;
+        let status_x = boxes_x + boxes_w + 10.;
+        let status_dot = if starting {
+            live_spinner(10.).absolute(status_w - 15., 6.)
+        } else {
+            rect(
+                7.,
+                7.,
+                if status_txt == "Live" { 0x6cc7a5 } else { MUTED },
+                4.,
+            )
+            .absolute(status_w - 13., 8.)
+        };
         let (mw, mh) = (width - 220., height - 76.);
         root = root
             .child(rect(width, 32., PANEL, 0.).absolute(0., 44.))
@@ -731,7 +756,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .absolute(17., 51.),
             )
             .child(
-                el().size(boxes_label.len() as f32 * 7.4 + 14., 22.)
+                el().size(boxes_w, 22.)
                     .radius(3.)
                     .hover_fill(c(RAISED))
                     .child(mono(boxes_label, 12., ICE).absolute(6., 3.))
@@ -745,11 +770,38 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     })
                     .absolute(boxes_x, 48.),
             )
-            .child(label(short(&s.error, 70), 12., GOLD).absolute(560., 51.))
+            .child(mono("·", 12., MUTED).absolute(boxes_x + boxes_w + 2., 51.))
+            .child(
+                el().size(status_w, 22.)
+                    .radius(3.)
+                    .hover_fill(c(RAISED))
+                    .child(
+                        mono(
+                            status_txt,
+                            12.,
+                            if status_txt == "Live" || starting {
+                                MINT
+                            } else {
+                                MUTED
+                            },
+                        )
+                        .absolute(6., 3.),
+                    )
+                    .child(status_dot)
+                    .help(format!("Hub {} — click to pause/resume live polling", s.host))
+                    .on_press(|s: &mut State| {
+                        s.live = !s.live;
+                        if s.live {
+                            s.refresh()
+                        }
+                    })
+                    .absolute(status_x, 48.),
+            )
+            .child(label(short(&s.error, 70), 12., GOLD).absolute(status_x + status_w + 14., 51.))
             .child(rule(width, 1.).absolute(0., 75.))
             .child(runs::sidebar(&mut layer, s, mh).absolute(0., 76.));
         let main = match s.tab {
-            0 => wall::overview(s, selected, &mut layer, mw, mh),
+            0 => viewspec::render_overview(s, selected, &mut layer, mw, mh),
             1 => plots::curves(s, selected, &mut layer, mw, mh),
             2 => plots::chart(s, selected, &mut layer, mw, mh),
             3 => eval::evaluation(s, &mut layer, mw, mh),

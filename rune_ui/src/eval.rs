@@ -129,8 +129,22 @@ pub fn evaluation(s: &State, layer: &mut Vec<El>, width: f32, height: f32) -> El
         .child(label(short(focused(s), 30), 14., MUTED).absolute(220., 26.));
     let b = &s.data.frame;
     if b.is_empty() {
+        if !s.data.report.is_empty() {
+            let body_h = (height - 224.).max(120.);
+            let mut lines = scroll("eval-report", width - 48., body_h);
+            for (i, ln) in s.data.report.lines().enumerate() {
+                lines = lines.child(
+                    mono(ln, 12.5, if ln.starts_with('#') { WHITE } else { 0xb9c7dc })
+                        .key(format!("rep-{i}"))
+                        .h(20.),
+                );
+            }
+            return panel
+                .child(label("Attached Autopsy / Eval Report", 12.5, MINT).absolute(24., 130.))
+                .child(lines.absolute(24., 156.));
+        }
         return panel.child(
-            label("Select a run with an evaluation frame", 15., MUTED).absolute(330., 320.),
+            label("Select a run with an evaluation frame or attach a report via `puffertel report attach`", 14., MUTED).absolute(200., 320.),
         );
     }
     let bad = label("Invalid or unsupported evaluation frame", 15., GOLD).absolute(310., 320.);

@@ -44,12 +44,11 @@ fn launch_with_reply(status: &'static str, reply: &'static str) -> Result<String
                 "bin":"/test/puffer","run":"0000000000000001","ckpt_id":0,"extra_args":["--headless"]
             })
         );
-        write!(
+        let _ = write!(
             socket,
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{reply}",
             reply.len()
-        )
-        .unwrap();
+        );
     });
     let result = blocking(hub.launch("0000000000000001".into(), "/test/puffer".into(), 0));
     worker.join().unwrap();
