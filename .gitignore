@@ -1,0 +1,15 @@
+# Compiled Bend 2 binaries
+/puffer_tel_server
+/puffer_tel_gui
+
+# Rust / Rune build outputs
+/rune_ui/target/
+/rune_ui/dist/
+
+# Python / OS / scratch
+__pycache__/
+*.pyc
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>PufferTel · Bend 2 Telemetry Console</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span class="brand-name">PufferTel</span>
+          <span class="brand-sub">PUF1/PFS1</span>
+        </div>
+        <div class="summary-strip" aria-label="Cluster telemetry summary">
+          <div class="stat-pill">
+            <span class="stat-label">Runs</span>
+            <span id="stat-total-runs" class="stat-val tabular">0</span>
+          </div>
+          <div class="stat-pill">
+            <span class="stat-label">Active</span>
+            <span id="stat-active-runs" class="stat-val tabular ok">0</span>
+          </div>
+          <div class="stat-pill">
+            <span class="stat-label">Selected</span>
+            <span id="stat-selected-runs" class="stat-val tabular accent">0</span>
+          </div>
+          <div class="stat-pill" title="Total dropped frames detected via seq gaps">
+            <span class="stat-label">Drops</span>
+            <span id="stat-total-drops" class="stat-val tabular">0</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <span id="renderer-badge" class="badge badge-muted" title="Active chart renderer">Canvas2D</span>
+        <span id="role-badge" class="badge badge-read" title="Session authorization role">read</span>
+        <button id="btn-live-poll" class="btn btn-chip active" type="button" title="Toggle 2s live polling">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span id="live-poll-label">Live 2s</span>
+        </button>
+        <button id="btn-refresh" class="btn btn-ghost" type="button" title="Refresh runs and current chart">Refresh</button>
+        <button id="btn-logout" class="btn btn-ghost" type="button">Logout</button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Left Sidebar: Virtualized Run List -->
+      <aside class="sidebar" aria-label="Runs sidebar">
+        <div class="sidebar-controls">
+          <div class="input-wrap">
+            <input id="run-search" class="input" type="search" placeholder="Filter run, env, host..." autocomplete="off" spellcheck="false">
+          </div>
+
+          <div class="filter-row">
+            <select id="env-filter" class="select" aria-label="Filter by environment">
+              <option value="">All envs</option>
+            </select>
+            <button id="btn-group-sweep" class="btn btn-chip btn-xs" type="button" title="Group runs by sweep prefix">
+              Group
+            </button>
+          </div>
+
+          <div id="status-chips" class="chip-group" role="group" aria-label="Filter by status">
+            <button class="chip active" data-status="all" type="button">All</button>
+            <button class="chip" data-status="running" type="button">Run</button>
+            <button class="chip" data-status="done" type="button">Done</button>
+            <button class="chip" data-status="early_stop" type="button">Stop</button>
+            <button class="chip" data-status="nan" type="button">NaN</button>
+            <button class="chip" data-status="sig" type="button">Sig</button>
+          </div>
+
+          <div class="selection-bar">
+            <span id="sidebar-count" class="muted mono tabular">0 / 0</span>
+            <div class="selection-actions">
+              <button id="btn-select-all" class="btn-link" type="button">All</button>
+              <span class="sep">·</span>
+              <button id="btn-select-none" class="btn-link" type="button">None</button>
+              <span class="sep">·</span>
+              <button id="btn-select-running" class="btn-link" type="button">Running</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="run-list-viewport" class="run-list-viewport" role="listbox" aria-label="Runs list">
+          <div id="run-list-spacer" class="run-list-spacer"></div>
+          <div id="run-list-items" class="run-list-items"></div>
+          <div id="run-list-empty" class="empty-state hidden">
+            <div class="empty-title">No matching runs</div>
+            <div class="empty-sub">Adjust filters or start streaming PUF1 telemetry.</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main Panel -->
+      <main class="main-panel">
+        <!-- Tab Bar -->
+        <nav class="tabbar" role="tablist" aria-label="Workspace views">
+          <button class="tab active" data-tab="charts" role="tab" aria-selected="true" type="button">Charts</button>
+          <button class="tab" data-tab="eval" role="tab" aria-selected="false" type="button">Live Eval</button>
+          <button class="tab" data-tab="checkpoints" role="tab" aria-selected="false" type="button">
+            Checkpoints <span id="tab-ckpt-count" class="tab-count tabular">0</span>
+          </button>
+          <button class="tab" data-tab="config" role="tab" aria-selected="false" type="button">Config Diff</button>
+
+          <div class="tabbar-meta">
+            <span id="inspected-run-label" class="mono muted">No run inspected</span>
+          </div>
+        </nav>
+
+        <!-- CHARTS PANEL -->
+        <section id="panel-charts" class="panel active" role="tabpanel">
+          <div class="toolbar">
+            <!-- Searchable Metric Picker -->
+            <div class="metric-picker" id="metric-picker">
+              <label class="ctrl-label" for="metric-search-input">Metric</label>
+              <div class="metric-combo">
+                <input id="metric-search-input" class="input input-mono" type="text" placeholder="Search metric..." autocomplete="off" spellcheck="false" aria-expanded="false" aria-controls="metric-dropdown">
+                <button id="metric-dropdown-toggle" class="combo-caret" type="button" aria-label="Toggle metric list">▾</button>
+                <div id="metric-dropdown" class="metric-dropdown hidden" role="listbox"></div>
+              </div>
+            </div>
+
+            <!-- X Axis -->
+            <div class="ctrl-group">
+              <span class="ctrl-label">X Axis</span>
+              <div id="xaxis-toggle" class="segmented" role="group" aria-label="X axis selector">
+                <button class="seg active" data-x="steps" type="button">steps</button>
+                <button class="seg" data-x="uptime" type="button">uptime</button>
+                <button class="seg" data-x="epoch" type="button">epoch</button>
+              </div>
+            </div>
+
+            <!-- EMA Slider -->
+            <div class="ctrl-group">
+              <label class="ctrl-label" for="ema-slider">EMA <span id="ema-val" class="mono tabular accent">0.60</span></label>
+              <input id="ema-slider" class="range" type="range" min="0" max="0.98" step="0.01" value="0.60">
+            </div>
+
+            <!-- Sweep Band -->
+            <div class="ctrl-group">
+              <span class="ctrl-label">Band</span>
+              <div id="band-toggle" class="segmented" role="group" aria-label="Sweep band mode">
+                <button class="seg active" data-band="iqr" type="button" title="Median with Q25–Q75 IQR band">IQR</button>
+                <button class="seg" data-band="minmax" type="button" title="Mean with min–max envelope">Min/Max</button>
+                <button class="seg" data-band="off" type="button" title="Individual run lines only">Off</button>
+              </div>
+            </div>
+
+            <!-- Bucket Resolution + Reset Zoom -->
+            <div class="ctrl-group ctrl-right">
+              <span id="chart-perf" class="mono muted tabular" title="Fetch + decode + smooth + draw timing">—</span>
+              <button id="btn-reset-zoom" class="btn btn-ghost btn-xs hidden" type="button">Reset Zoom</button>
+            </div>
+          </div>
+
+          <div class="chart-stage" id="chart-stage">
+            <canvas id="chart-gpu-canvas" class="chart-canvas"></canvas>
+            <canvas id="chart-overlay-canvas" class="chart-canvas chart-overlay"></canvas>
+            <div id="chart-tooltip" class="chart-tooltip hidden"></div>
+            <div id="chart-empty" class="empty-state">
+              <div class="empty-title">Select runs and a metric</div>
+              <div class="empty-sub">Drag across the chart to zoom X-axis · Double-click to reset</div>
+            </div>
+          </div>
+
+          <!-- Active Run Series Legend / Readout -->
+          <div class="chart-footer">
+            <div id="chart-legend" class="legend-strip"></div>
+            <div id="chart-range-info" class="mono muted tabular">Drag to zoom · Double-click to reset</div>
+          </div>
+        </section>
+
+        <!-- LIVE EVAL PANEL -->
+        <section id="panel-eval" class="panel" role="tabpanel">
+          <div class="toolbar">
+            <div class="ctrl-group">
+              <span class="ctrl-label">Run</span>
+              <select id="eval-run-select" class="select select-mono" aria-label="Eval target run"></select>
+            </div>
+            <div class="ctrl-group">
+              <span class="ctrl-label">Poll</span>
+              <div id="eval-rate-toggle" class="segmented" role="group" aria-label="Eval polling interval">
+                <button class="seg" data-ms="250" type="button">250ms</button>
+                <button class="seg active" data-ms="500" type="button">500ms</button>
+                <button class="seg" data-ms="1000" type="button">1s</button>
+              </div>
+            </div>
+            <div class="ctrl-group">
+              <button id="btn-eval-poll" class="btn btn-chip" type="button">
+                <span class="pulse-dot" aria-hidden="true"></span>
+                <span id="eval-poll-label">Start Polling</span>
+              </button>
+              <button id="btn-eval-once" class="btn btn-ghost btn-xs" type="button">Pull Once</button>
+            </div>
+            <div class="ctrl-group ctrl-right">
+              <span id="eval-status-pill" class="badge badge-muted">idle</span>
+            </div>
+          </div>
+
+          <div class="eval-layout">
+            <div class="eval-viewport">
+              <div class="eval-canvas-wrap" id="eval-canvas-wrap">
+                <canvas id="eval-canvas" width="640" height="384"></canvas>
+                <div id="eval-empty" class="empty-state">
+                  <div class="empty-title">No eval frame yet</div>
+                  <div class="empty-sub">Waiting for PUF1 EVAL_FRAME (204 No Content).</div>
+                </div>
+              </div>
+              <div class="eval-hud" id="eval-hud">
+                <div class="hud-item"><span class="hud-k">pixfmt</span><span id="hud-pixfmt" class="hud-v mono">—</span></div>
+                <div class="hud-item"><span class="hud-k">episode</span><span id="hud-ep" class="hud-v mono tabular">—</span></div>
+                <div class="hud-item"><span class="hud-k">step</span><span id="hud-step" class="hud-v mono tabular">—</span></div>
+                <div class="hud-item"><span class="hud-k">reward</span><span id="hud-reward" class="hud-v mono tabular">—</span></div>
+                <div class="hud-item"><span class="hud-k">return</span><span id="hud-return" class="hud-v mono tabular">—</span></div>
+                <div class="hud-item"><span class="hud-k">action</span><span id="hud-action" class="hud-v mono tabular">—</span></div>
+                <div class="hud-item"><span class="hud-k">seq</span><span id="hud-seq" class="hud-v mono tabular">—</span></div>
+                <div class="hud-item"><span class="hud-k">fps</span><span id="hud-fps" class="hud-v mono tabular">0.0</span></div>
+              </div>
+            </div>
+
+            <!-- Admin-only eval launcher -->
+            <aside id="eval-admin-panel" class="admin-card hidden">
+              <div class="card-title">
+                <span>Launch Eval</span>
+                <span class="badge badge-admin">admin</span>
+              </div>
+              <form id="eval-launch-form" class="form-stack">
+                <label class="field">
+                  <span class="field-label">Eval Binary (allowlisted)</span>
+                  <input id="eval-bin-input" class="input input-mono" type="text" placeholder="/path/to/eval_bin" required>
+                </label>
+                <label class="field">
+                  <span class="field-label">Checkpoint ID</span>
+                  <input id="eval-ckpt-input" class="input input-mono tabular" type="number" min="0" value="0" required>
+                </label>
+                <label class="field">
+                  <span class="field-label">Extra Args (space-separated)</span>
+                  <input id="eval-args-input" class="input input-mono" type="text" placeholder="--eval.episodes 10">
+                </label>
+                <button id="btn-eval-launch" class="btn btn-primary" type="submit">Start Eval Worker</button>
+                <div id="eval-launch-msg" class="form-msg mono"></div>
+              </form>
+            </aside>
+          </div>
+        </section>
+
+        <!-- CHECKPOINTS PANEL -->
+        <section id="panel-checkpoints" class="panel" role="tabpanel">
+          <div class="toolbar">
+            <div class="ctrl-group">
+              <span class="ctrl-label">Run</span>
+              <select id="ckpt-run-select" class="select select-mono" aria-label="Checkpoint run"></select>
+            </div>
+            <div class="ctrl-group">
+              <button id="btn-ckpt-refresh" class="btn btn-ghost btn-xs" type="button">Reload</button>
+            </div>
+            <div class="ctrl-group ctrl-right">
+              <span id="ckpt-summary" class="mono muted tabular">0 checkpoints</span>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table" id="ckpt-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Tag</th>
+                  <th class="num">Agent Steps</th>
+                  <th class="num">Epoch</th>
+                  <th class="num">Size</th>
+                  <th>Modified (UTC)</th>
+                  <th>Path</th>
+                  <th class="num">Download</th>
+                </tr>
+              </thead>
+              <tbody id="ckpt-tbody"></tbody>
+            </table>
+            <div id="ckpt-empty" class="empty-state">
+              <div class="empty-title">No checkpoints recorded</div>
+              <div class="empty-sub">Select a run that has emitted CKPT frames.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- CONFIG DIFF / INSPECTOR PANEL -->
+        <section id="panel-config" class="panel" role="tabpanel">
+          <div class="toolbar">
+            <div class="ctrl-group">
+              <label class="toggle-inline">
+                <input id="cfg-diff-only" type="checkbox">
+                <span>Show differences only</span>
+              </label>
+            </div>
+            <div class="ctrl-group">
+              <input id="cfg-search" class="input input-mono" type="search" placeholder="Filter config key..." autocomplete="off" spellcheck="false">
+            </div>
+            <div class="ctrl-group ctrl-right">
+              <span id="cfg-summary" class="mono muted tabular">0 keys</span>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table" id="cfg-table">
+              <thead id="cfg-thead"></thead>
+              <tbody id="cfg-tbody"></tbody>
+            </table>
+            <div id="cfg-empty" class="empty-state">
+              <div class="empty-title">No config snapshots</div>
+              <div class="empty-sub">Select or inspect one or more runs to compare `.ini` configs.</div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Login Modal -->
+  <div id="login-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="login-title">
+    <div class="modal-card">
+      <div class="brand modal-brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-name" id="login-title">PufferTel Sign In</span>
+      </div>
+      <p class="modal-sub">Enter your read or admin session token to access telemetry streams.</p>
+      <form id="login-form" class="form-stack">
+        <label class="field">
+          <span class="field-label">Access Token</span>
+          <input id="login-token-input" class="input input-mono" type="text" placeholder="Paste read_token, admin_token, or login_url" autocomplete="off" spellcheck="false" required>
+        </label>
+        <div id="login-error" class="form-error hidden"></div>
+        <button id="btn-login-submit" class="btn btn-primary" type="submit">Authenticate</button>
+      </form>
+      <div class="modal-hint muted">
+        Tokens are reusable across tabs and refreshes until <code>puffer_tel_server</code> restarts
+        (pass <code>--read-token</code> / <code>--admin-token</code> to pin them). You can paste either the raw token or the full <code>login_url</code> printed by the server.
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

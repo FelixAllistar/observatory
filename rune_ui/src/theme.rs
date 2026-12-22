@@ -1,0 +1,130 @@
+use super::*;
+use rune_kit::{Kit, Select, SelectAppearance};
+
+pub fn kit() -> &'static Kit {
+    static KIT: std::sync::OnceLock<Kit> = std::sync::OnceLock::new();
+    KIT.get_or_init(|| {
+        let mut k = rune_theme_opencode::kit(true).clone();
+        let p = &mut k.c;
+        p.page = c(BG);
+        p.bg_base = c(PANEL);
+        p.bg_deep = c(BG);
+        p.layer_01 = c(PANEL);
+        p.layer_02 = c(RAISED);
+        p.layer_03 = c(EDGE);
+        p.bg_button_neutral = c(RAISED);
+        p.bg_accent = c(0xbac8dc);
+        p.bg_contrast = c(0xbac8dc);
+        p.text_contrast = c(BG);
+        p.std_text = c(WHITE);
+        p.text_accent = c(0xbac8dc);
+        p.text_base = c(WHITE);
+        p.text_strong = c(WHITE);
+        p.text_muted = c(MUTED);
+        p.text_weak = c(MUTED);
+        p.icon_accent = c(0xbac8dc);
+        p.border_base = c(EDGE);
+        p.border_muted = c(EDGE);
+        p.border_weak = c(EDGE);
+        p.border_focus = c(0xbac8dc);
+        p.border_active = c(0xbac8dc);
+        p.surface_base = c(PANEL);
+        p.surface_weak = c(BG);
+        p.surface_raised = c(RAISED);
+        p.surface_raised_base = c(RAISED);
+        p.surface_hover = c(EDGE);
+        p.surface_float = c(RAISED);
+        k
+    })
+}
+pub fn action(t: &str, w: f32, solid: bool) -> El {
+    let button = el()
+        .size(w, 30.)
+        .center()
+        .role("button")
+        .label(t.to_owned())
+        .focusable(true)
+        .hover_brightness(1.4);
+    if solid {
+        button.fill(c(0xc3cedf)).child(label(t, 13., BG))
+    } else {
+        button.child(label(t, 13., MUTED))
+    }
+}
+pub fn link(t: &str, w: f32, on: bool) -> El {
+    el().size(w, 30.)
+        .center()
+        .role("button")
+        .label(t.to_owned())
+        .focusable(true)
+        .hover_brightness(1.5)
+        .child(label(t, 13., if on { WHITE } else { MUTED }))
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Menu {
+    Filter(usize),
+    Metric,
+    XAxis,
+    Scatter(usize),
+    Checkpoint,
+}
+
+pub fn pick(s: &State, layer: &mut Vec<El>, slot: Menu, w: f32, options: Vec<String>) -> El {
+    let selected = match slot {
+        Menu::Filter(i) => &s.selection.filters[i],
+        Menu::Metric => &s.metric,
+        Menu::XAxis => &s.x,
+        Menu::Scatter(i) => &s.axes[i],
+        Menu::Checkpoint => unreachable!("checkpoint uses its numeric ID"),
+    };
+    let items = options.into_iter().map(|key| {
+        let name = match slot {
+            Menu::Filter(i) if key.is_empty() => {
+                ["All envs", "All boxes", "All states", "All sweeps"][i]
+            }
+            Menu::Scatter(_) if key.starts_with("cfg.") => key.rsplit('.').next().unwrap(),
+            _ => key.as_str(),
+        };
+        let item = rune_kit::SelectOption::new(&key, name);
+        if name != key && !key.is_empty() {
+            item.detail(key)
+        } else {
+            item
+        }
+    });
+    let display = match slot {
+        Menu::Filter(i) if selected.is_empty() => ["All envs", "All boxes", "Status", "Sweep"][i],
+        Menu::Scatter(_) if selected.starts_with("cfg.") => selected.rsplit('.').next().unwrap(),
+        _ => selected.as_str(),
+    };
+    select(
+        s,
+        layer,
+        slot,
+        w,
+        Select::options(format!("{slot:?}"), items)
+            .current(Some(selected))
+            .current_label(Some(display.to_owned())),
+    )
+}
+
+pub fn select(s: &State, layer: &mut Vec<El>, slot: Menu, w: f32, control: Select) -> El {
+    let mut theme = kit().clone();
+    let control = if matches!(slot, Menu::Filter(_)) {
+        theme.c.text_base = c(MUTED);
+        theme.ty.small_medium = TextStyle::new(11.5, 400.);
+        control.control_size(rune_kit::ControlSize::Small)
+    } else {
+        control
+    };
+    control
+        .appearance(SelectAppearance::Inline)
+        .width(w)
+        .menu_min_width(230.)
+        .open(s.menu == Some(slot))
+        .on_toggle(move |s: &mut State| s.menu = (s.menu != Some(slot)).then_some(slot))
+        .on_close(|s: &mut State| s.menu = None)
+        .on_choose(move |s: &mut State, v, _| s.choose(slot, v.into()))
+        .build(&theme, layer)
+        .max_w(w)
+}

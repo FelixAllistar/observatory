@@ -1,0 +1,327 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+root=$(dirname "$(realpath "$0")")
+bin=$root/puffer_tel_server
+conf=$HOME/.config/puffertel
+state=$HOME/.local/state/puffertel
+mkdir -p "$state"
+if [[ ! -s $conf/config ]]; then
+    "$bin" --init
+fi
+while IFS='=' read -r name value; do
+    case "$name" in
+        port|token|read|data|puf|checkpoints|socket|eval_allow)
+            printf -v "$name" '%s' "$value"
+            ;;
+    esac
+done < "$conf/config"
+socket=${socket:-/tmp/puffer_tel.sock}
+port=${PUF_PORT:-$port}
+url=http://127.0.0.1:$port
+boxes=$conf/boxes.conf
+mkdir -p "$puf" "$data" "$checkpoints"
+touch "$boxes"
+common=(--port "$port" --data-dir "$data" --puf-dir "$puf" --socket "$socket"
+    --checkpoint-dir "$checkpoints" --ui-dir "$root/ui" --eval-allow "${eval_allow:-}")
+log=$state/server.log
+
+alive() {
+    local pid
+    [[ -s $1 ]] && read -r pid < "$1" && [[ $pid =~ ^[1-9][0-9]+$ ]] &&
+        [[ $(readlink "/proc/$pid/exe") == "$bin"* ]]
+}
+
+stop_pid() {
+    local pid file=$1
+    if alive "$file"; then
+        read -r pid < "$file"
+        kill "$pid"
+        for ((i=0; i<100; i++)); do
+            if ! alive "$file"; then
+                break
+            fi
+            sleep .03
+        done
+        if alive "$file"; then
+            echo "Failed to stop PID $pid" >&2
+            exit 1
+        fi
+    fi
+    rm -f "$file"
+}
+
+sync_box() {
+    local name=$1 uri=$2 key=$3 host ssh_port path
+    [[ $name =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+    if [[ ! $uri =~ ^ssh://([a-zA-Z0-9_][a-zA-Z0-9_.@-]*):([0-9]+)(/[a-zA-Z0-9_./-]+)$ ]]; then
+        echo "Invalid SSH URL for $name" >&2
+        return 1
+    fi
+    host=${BASH_REMATCH[1]}
+    ssh_port=${BASH_REMATCH[2]}
+    path=${BASH_REMATCH[3]}
+    if [[ -z $key && -f $HOME/.ssh/vast_ed25519 ]]; then
+        key=$HOME/.ssh/vast_ed25519
+    fi
+    if alive "$state/box-$name.pid"; then
+        return
+    fi
+    setsid "$bin" --agent "$url" --box "$name" --ssh "$host" --ssh-port "$ssh_port" \
+        --ssh-key "$key" --puf-dir "$path" --data-dir "$data" >>"$log" 2>&1 </dev/null &
+    echo "$!" > "$state/box-$name.pid"
+}
+
+start() {
+    if ! alive "$state/server.pid"; then
+        setsid "$bin" "${common[@]}" "$@" >>"$log" 2>&1 </dev/null &
+        echo "$!" > "$state/server.pid"
+        for ((i=0; i<300; i++)); do
+            sleep .05
+            if ! alive "$state/server.pid"; then
+                tail -5 "$log" >&2
+                exit 1
+            fi
+            if curl -fsS --max-time 1 "$url/" >/dev/null 2>&1; then
+                break
+            fi
+        done
+    fi
+    while read -r name uri key; do
+        if [[ -n $name && $name != \#* ]]; then
+            sync_box "$name" "$uri" "$key"
+        fi
+    done < "$boxes"
+}
+
+stop() {
+    for file in "$state"/box-*.pid; do
+        stop_pid "$file"
+    done
+    if alive "$state/server.pid"; then
+        stop_pid "$state/server.pid"
+        if [[ -S $socket && -O $socket ]]; then
+            rm -f -- "$socket"
+        fi
+    fi
+}
+
+case "${1:-help}" in
+    start|web)
+        start
+        echo "$url"
+        ;;
+    stop)
+        stop
+        ;;
+    status)
+        if alive "$state/server.pid"; then
+            echo "Hub: running at $url (PID $(cat "$state/server.pid"))"
+        else
+            echo 'Hub: stopped'
+        fi
+        while read -r name uri key; do
+            if [[ -n $name && $name != \#* ]]; then
+                if alive "$state/box-$name.pid"; then
+                    echo "Box $name: pulling (PID $(cat "$state/box-$name.pid")) <- $uri"
+                else
+                    echo "Box $name: STOPPED <- $uri"
+                fi
+            fi
+        done < "$boxes"
+        ;;
+    logs)
+        touch "$log"
+        exec tail -n 60 -F "$log"
+        ;;
+    rune)
+        if ! curl -sS --max-time 2 "$url/api/me" >/dev/null 2>&1; then
+            start
+        fi
+        shift
+        use_wsl=0
+        if [[ ${1:-} == --wsl ]]; then
+            use_wsl=1
+            shift
+        fi
+        win_exe=""
+        if [[ $use_wsl -eq 0 && -d /mnt/c/Users ]]; then
+            for candidate in /mnt/c/Users/*/AppData/Local/Observatory/Observatory.exe; do
+                if [[ -f $candidate ]]; then
+                    win_exe="$candidate"
+                    break
+                fi
+            done
+        fi
+        if [[ -n $win_exe ]]; then
+            nohup "$win_exe" "$@" >/dev/null 2>&1 &
+            exit 0
+        fi
+        (cd "$root/rune_ui" && cargo build --release --locked)
+        PUF_HUB="$url" exec "$root/rune_ui/target/release/puffertel-rune" "$@"
+        ;;
+    build-win)
+        win_user=$(cmd.exe /c "echo %USERPROFILE%" 2>/dev/null | tr -d '\r')
+        win_dir=$(wslpath -u "$win_user")/AppData/Local/Observatory
+        mkdir -p "$win_dir/build"
+        rsync -a --delete --exclude target --exclude dist "$root/rune_ui/" "$win_dir/build/"
+        (cd "$win_dir/build" && "$(wslpath -u "$win_user")/.cargo/bin/cargo.exe" build --release --locked < /dev/null)
+        if [[ -f "$win_dir/Observatory.exe" ]]; then
+            rm -f "$win_dir/Observatory.old.exe" 2>/dev/null || true
+            mv -f "$win_dir/Observatory.exe" "$win_dir/Observatory.old.exe" 2>/dev/null || true
+        fi
+        cp -f "$win_dir/build/target/release/puffertel-rune.exe" "$win_dir/Observatory.exe"
+        rm -f "$win_dir/Observatory.old.exe" 2>/dev/null || true
+        echo "Built $win_dir/Observatory.exe"
+        ;;
+    clear-demo|delete-run)
+        target=${2:-}
+        if [[ $1 == delete-run && -z $target ]]; then
+            echo "Usage: puffertel delete-run <run_hash_or_id_substr>" >&2
+            exit 2
+        fi
+        was_running=0
+        if alive "$state/server.pid"; then
+            was_running=1
+            stop
+        fi
+        python3 - "$data" "$1" "$target" <<'PY'
+import glob, os, struct, sys
+
+data_dir, mode, target = sys.argv[1], sys.argv[2], sys.argv[3]
+logs = sorted(glob.glob(os.path.join(data_dir, "frames.log*")))
+if not logs:
+    print("No journal files found.")
+    sys.exit(0)
+
+# Pass 1: map each journal source -> (run_hash_hex, run_id)
+src_info = {}
+for path in logs:
+    with open(path, "rb") as f:
+        buf = f.read()
+    off = 0
+    while off + 8 <= len(buf):
+        k, n = struct.unpack_from("<II", buf, off)
+        if off + 8 + k + n > len(buf) or n == 0:
+            break
+        src = buf[off + 8:off + 8 + k].decode("utf-8", "replace")
+        batch = buf[off + 8 + k:off + 8 + k + n]
+        bo = 0
+        while bo + 16 <= len(batch):
+            magic, ftype, flags, aux, plen, seq = struct.unpack_from("<4sBBHII", batch, bo)
+            if magic != b"PUF1" or bo + 16 + plen > len(batch):
+                break
+            if ftype == 1 and plen >= 24:
+                rh, _ts, elen, rlen, _hlen, _ncfg = struct.unpack_from("<QQHHHH", batch, bo + 16)
+                rid = batch[bo + 40 + elen:bo + 40 + elen + rlen].decode("utf-8", "replace")
+                src_info[src] = (f"{rh:016x}", rid)
+            bo += 16 + plen
+        off += 8 + k + n
+
+drop_srcs = set()
+for src, (rhex, rid) in src_info.items():
+    if mode == "clear-demo" and rhex.startswith("5e7a"):
+        drop_srcs.add(src)
+    elif mode == "delete-run" and (target == rhex or target in rid or target in rhex):
+        drop_srcs.add(src)
+
+kept_recs, dropped_recs = 0, 0
+for path in logs:
+    with open(path, "rb") as f:
+        buf = f.read()
+    out = bytearray()
+    off = 0
+    while off + 8 <= len(buf):
+        k, n = struct.unpack_from("<II", buf, off)
+        if off + 8 + k + n > len(buf) or n == 0:
+            break
+        src = buf[off + 8:off + 8 + k].decode("utf-8", "replace")
+        if src in drop_srcs:
+            dropped_recs += 1
+        else:
+            out.extend(buf[off:off + 8 + k + n])
+            kept_recs += 1
+        off += 8 + k + n
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(out)
+    os.replace(tmp, path)
+
+print(f"Removed {len(drop_srcs)} run(s) ({dropped_recs} journal records); kept {kept_recs} records.")
+PY
+        if [[ $was_running -eq 1 ]]; then
+            start
+        fi
+        ;;
+    demo)
+        start
+        shift
+        PUF_SOCKET="$socket" PUF_CKPT_DIR="$checkpoints" exec python3 "$root/demo.py" "$@"
+        ;;
+    gui)
+        start
+        shift
+        exec "$root/puffer_tel_gui" --port "$port" "$@"
+        ;;
+    add-box|remove-box)
+        [[ ${2:-} =~ ^[a-zA-Z0-9_-]+$ ]] || exit 2
+        if [[ $1 == add-box ]]; then
+            [[ $# -ge 5 && $3 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$ && $4 =~ ^[0-9]+$ ]]
+            [[ $5 =~ ^/[a-zA-Z0-9_./-]+$ && ${6:-} != *$'\n'* ]]
+        fi
+        stop_pid "$state/box-$2.pid"
+        awk -v name="$2" '$1 != name' "$boxes" > "$boxes.new"
+        if [[ $1 == add-box ]]; then
+            printf '%s ssh://%s:%s%s %s\n' "$2" "$3" "$4" "$5" "${6:-}" >> "$boxes.new"
+        fi
+        mv "$boxes.new" "$boxes"
+        if [[ $1 == add-box ]]; then
+            start
+            if alive "$state/box-$2.pid"; then
+                echo "Added box $2 (puller PID $(cat "$state/box-$2.pid"))"
+            else
+                echo "Added box $2 (puller failed to start — check puffertel logs)" >&2
+                exit 1
+            fi
+        else
+            echo "Removed box $2"
+        fi
+        ;;
+    boxes)
+        while read -r name uri key; do
+            if [[ -n $name && $name != \#* ]]; then
+                st="stopped"
+                if alive "$state/box-$name.pid"; then
+                    st="running (PID $(cat "$state/box-$name.pid"))"
+                fi
+                printf '%s  [%s]  %s  %s\n' "$name" "$st" "$uri" "${key:-}"
+            fi
+        done < "$boxes"
+        ;;
+    token)
+        printf 'Admin token %s\nRead link %s/auth/login?token=%s\n' "$token" "$url" "$read"
+        ;;
+    share)
+        if ! command -v cloudflared >/dev/null && [[ ! -x $HOME/.local/bin/cloudflared ]]; then
+            echo "Install cloudflared for sharing" >&2
+            exit 1
+        fi
+        restore=stop
+        if alive "$state/server.pid"; then
+            restore=start
+        fi
+        stop
+        trap 'stop; "$restore"' EXIT
+        start --require-auth --share
+        PUF_READ_TOKEN="$read" PUF_ADMIN_TOKEN="$token" "$root/tunnel/share.sh" \
+            --port "$port" --attach
+        ;;
+    --agent)
+        exec "$bin" "$@"
+        ;;
+    *)
+        echo "puffertel start|stop|status|logs|demo|clear-demo|delete-run|gui|rune|web|boxes|token|share"
+        echo "puffertel add-box NAME USER@HOST PORT /REMOTE/PUF [KEY] | remove-box NAME"
+        echo "puffertel --agent HUB_URL --box NAME --puf-dir DIR --admin-token TOKEN"
+        ;;
+esac

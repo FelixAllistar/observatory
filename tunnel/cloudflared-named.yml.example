@@ -1,0 +1,35 @@
+# Example Named Cloudflare Tunnel config for PufferTel (Bend 2 Telemetry Server)
+#
+# Prerequisites:
+#   1. Own a domain managed in Cloudflare DNS.
+#   2. Authenticate once:     cloudflared tunnel login
+#   3. Create named tunnel:   cloudflared tunnel create puffertel
+#   4. Route DNS record:      cloudflared tunnel route dns puffertel tel.example.com
+#   5. Protect with Cloudflare Access (Zero Trust -> Access -> Applications):
+#      Add an SSO policy (email/GitHub/Google) in front of tel.example.com
+#      so every request is authenticated at Cloudflare's edge BEFORE reaching
+#      puffer_tel_server's own 128-bit token auth.
+#
+# Run:
+#   cloudflared tunnel --config ./cloudflared-named.yml run puffertel
+#
+# Note on large checkpoints:
+#   Cloudflare Tunnel is ideal for low-bandwidth telemetry metadata (PFS1 slices,
+#   eval cell frames, API calls). Bulk model weights (hundreds of MB to GBs)
+#   should be uploaded asynchronously to Cloudflare R2 ($0 egress) or pulled
+#   over Tailscale WireGuard instead of pushing through a proxied HTTP tunnel.
+
+tunnel: <TUNNEL-UUID>
+credentials-file: /home/<USER>/.cloudflared/<TUNNEL-UUID>.json
+
+originRequest:
+  connectTimeout: 10s
+  noTLSVerify: false
+
+ingress:
+  - hostname: tel.example.com
+    service: http://127.0.0.1:8420
+    originRequest:
+      httpHostHeader: tel.example.com
+  # Catch-all required by cloudflared
+  - service: http_status:404

@@ -1,0 +1,658 @@
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type Result<T> = std::result::Result<T, String>;
+pub type Sample = [f32; 4]; // x, minimum, maximum, mean
+pub type Series = BTreeMap<String, Vec<Sample>>;
+
+#[derive(Default)]
+pub struct Data {
+    pub snapshot: std::sync::Arc<[u8]>,
+    pub runs: Vec<Value>,
+    pub boxes: usize,
+    pub box_list: Vec<Value>,
+    pub series: BTreeMap<String, Series>,
+    pub scores: BTreeMap<String, f32>,
+    pub focus: String,
+    pub checkpoints: Vec<Value>,
+    pub frame: Vec<u8>,
+    pub metric: String,
+}
+fn now_unix_secs() -> f64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now() / 1000.0
+    }
+}
+
+pub fn final_score(r: &Value) -> Option<f32> {
+    // Only runs that sent RUN_END (done/early_stop/nan/sig) have a real final_score;
+    // running and timed-out/killed ("stopped") runs only have placeholder 0.
+    match r["status"].as_str() {
+        Some("running" | "stopped") | None => None,
+        _ => r["final_score"].as_f64().map(|n| n as f32),
+    }
+}
+
+struct Request<'a> {
+    key: &'a str,
+    hashes: Vec<&'a str>,
+    buckets: usize,
+    scores_only: bool,
+}
+
+// Keep Overview representative across groups and the run order, including
+// the focused run for its tile. Curves always loads the entire selection.
+fn overview_hashes<'a>(selected: &[&'a Value], focus: &'a str) -> Vec<&'a str> {
+    const LIMIT: usize = 128;
+    let mut hashes = vec![];
+    if !focus.is_empty() {
+        hashes.push(focus);
+    }
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for &r in selected {
+        if id(r) != focus {
+            groups.entry(super::group(r)).or_default().push(id(r));
+        }
+    }
+    let mut remaining = groups.values().map(Vec::len).sum::<usize>();
+    for group in groups.values() {
+        let count = ((LIMIT - hashes.len()) * group.len())
+            .div_ceil(remaining)
+            .min(group.len());
+        hashes.extend((0..count).map(|i| group[i * group.len() / count]));
+        remaining -= group.len();
+    }
+    hashes
+}
+
+pub fn field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default()
+}
+pub fn id(r: &Value) -> &str {
+    field(r, "run_hash")
+}
+pub fn metrics(r: &Value) -> impl Iterator<Item = &str> {
+    r["metrics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+pub fn word(v: &[u8], p: usize) -> u32 {
+    u32::from_le_bytes(v[p..p + 4].try_into().unwrap())
+}
+pub fn wide(v: &[u8], p: usize) -> u64 {
+    u64::from_le_bytes(v[p..p + 8].try_into().unwrap())
+}
+fn decode(mut bytes: &[u8], out: &mut Series) -> Result<()> {
+    let bad = "Invalid PFS1 series";
+    if bytes.len() < 16 || &bytes[..4] != b"PFS1" {
+        return Err(bad.into());
+    }
+    let count = word(bytes, 4);
+    bytes = &bytes[16..];
+    for _ in 0..count {
+        if bytes.len() < 16 {
+            return Err(bad.into());
+        }
+        let hash = format!("{:016x}", wide(bytes, 0));
+        let n = word(bytes, 8) as usize;
+        bytes = &bytes[16..];
+        if n > bytes.len() / 16 {
+            return Err(bad.into());
+        }
+        let samples = (0..n)
+            .map(|i| std::array::from_fn(|k| f32::from_bits(word(bytes, 4 * (k * n + i)))))
+            .filter(|a: &Sample| a.iter().all(|v| v.is_finite()))
+            .collect();
+        out.insert(hash, samples);
+        bytes = &bytes[16 * n..];
+    }
+    Ok(())
+}
+fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+pub struct Hub {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub host: String,
+    pub token: String,
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub fn blocking<T>(f: impl Future<Output = T>) -> T {
+    use std::task::{Context, Poll, Waker};
+    // Native get() uses blocking I/O exclusively, on the worker thread.
+    match std::pin::pin!(f).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(v) => v,
+        Poll::Pending => unreachable!(),
+    }
+}
+#[cfg(target_os = "windows")]
+static HUB_STARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn hub_starting() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        HUB_STARTING.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+pub fn clear_hub_starting() {
+    #[cfg(target_os = "windows")]
+    HUB_STARTING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_wsl_puffertel(cmd: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("wsl.exe")
+        .args(["-e", "bash", "-lc", cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+#[cfg(target_os = "windows")]
+fn try_autostart_wsl_hub(host: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !(host.starts_with("127.0.0.1:") || host.starts_with("localhost:")) {
+        return;
+    }
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    HUB_STARTING.store(true, Ordering::SeqCst);
+    run_wsl_puffertel("~/.local/bin/puffertel start");
+}
+
+impl Hub {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn request(&self, path: &str, post: Option<&str>) -> std::io::Result<impl std::io::Read> {
+        use std::{
+            io::{BufRead, BufReader, Error, Write},
+            net::TcpStream,
+            time::Duration,
+        };
+        if path.contains(['\r', '\n']) || self.token.contains(['\r', '\n']) {
+            return Err(Error::other("Invalid request"));
+        }
+        let mut s = match TcpStream::connect(&self.host) {
+            Ok(stream) => stream,
+            Err(e) => {
+                #[cfg(target_os = "windows")]
+                try_autostart_wsl_hub(&self.host);
+                return Err(e);
+            }
+        };
+        s.set_read_timeout(Some(Duration::from_secs(20)))?;
+        let method = if post.is_some() { "POST" } else { "GET" };
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            self.host
+        )?;
+        if !self.token.is_empty() {
+            write!(s, "Authorization: Bearer {}\r\n", self.token)?;
+        }
+        if let Some(json) = post {
+            write!(
+                s,
+                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                json.len()
+            )?;
+        } else {
+            s.write_all(b"\r\n")?;
+        }
+        let mut body = BufReader::new(s);
+        let mut line = String::new();
+        body.read_line(&mut line)?;
+        match line.split_whitespace().nth(1) {
+            Some("200" | "201" | "202" | "204") => (),
+            Some(code) => return Err(Error::other(format!("HTTP {code}"))),
+            None => return Err(Error::other("No HTTP response")),
+        }
+        loop {
+            line.clear();
+            if body.read_line(&mut line)? == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        Ok(body)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn send(&self, path: &str, post: Option<&str>) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let mut data = vec![];
+        self.request(path, post)
+            .and_then(|mut r| r.read_to_end(&mut data))
+            .map_err(|e| e.to_string())?;
+        Ok(data)
+    }
+    #[cfg(target_arch = "wasm32")]
+    async fn send(&self, path: &str, post: Option<&str>) -> Result<Vec<u8>> {
+        use wasm_bindgen_futures::JsFuture;
+        let err = |e| format!("{e:?}");
+        let opts = web_sys::RequestInit::new();
+        if let Some(body) = post {
+            opts.set_method("POST");
+            opts.set_body(&body.into());
+        }
+        let req = web_sys::Request::new_with_str_and_init(path, &opts).map_err(err)?;
+        if post.is_some() {
+            req.headers()
+                .set("Content-Type", "application/json")
+                .map_err(err)?;
+        }
+        if !self.token.is_empty() {
+            req.headers()
+                .set("Authorization", &format!("Bearer {}", self.token))
+                .map_err(err)?;
+        }
+        let resp: web_sys::Response =
+            JsFuture::from(web_sys::window().unwrap().fetch_with_request(&req))
+                .await
+                .map_err(err)?
+                .into();
+        if !resp.ok() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        let buf = JsFuture::from(resp.array_buffer().map_err(err)?)
+            .await
+            .map_err(err)?;
+        Ok(js_sys::Uint8Array::new(&buf).to_vec())
+    }
+    async fn get(&self, path: &str) -> Result<Vec<u8>> {
+        self.send(path, None).await
+    }
+    pub async fn launch(&self, run: String, bin: String, ckpt_id: u64) -> Result<String> {
+        let body =
+            serde_json::json!({"run":run,"bin":bin,"ckpt_id":ckpt_id,"extra_args":["--headless"]});
+        let bytes = self.send("/api/eval/start",Some(&body.to_string())).await
+            .map_err(|e| match e.as_str() {
+                "HTTP 403" => format!(
+                    "Forbidden · Check admin access and add --eval-allow {bin} to enable remote eval launch"
+                ),
+                _ => format!("Eval launch failed · {e}"),
+            })?;
+        let reply: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid eval response")?;
+        if let Some(pid) = reply["pid"].as_u64().or_else(|| reply.as_u64()) {
+            Ok(format!("Started PID {pid}"))
+        } else {
+            Err(format!("Eval response · {reply}"))
+        }
+    }
+    pub async fn add_box(
+        &self,
+        name: String,
+        host: String,
+        port: String,
+        puf_dir: String,
+        key: String,
+    ) -> Result<()> {
+        let body = serde_json::json!({
+            "name": name,
+            "host": host,
+            "port": port,
+            "puf_dir": puf_dir,
+            "key": key,
+        });
+        self.send("/api/boxes/add", Some(&body.to_string())).await?;
+        Ok(())
+    }
+    pub async fn remove_box(&self, name: String) -> Result<()> {
+        let body = serde_json::json!({"name": name});
+        self.send("/api/boxes/remove", Some(&body.to_string())).await?;
+        Ok(())
+    }
+    async fn json(&self, path: &str) -> Result<Value> {
+        serde_json::from_slice(&self.get(path).await?).map_err(|e| e.to_string())
+    }
+    async fn series(&self, request: &Request<'_>, x: &str) -> Result<Series> {
+        let mut lines = Series::new();
+        for chunk in request.hashes.chunks(64) {
+            let path = format!(
+                "/api/series?runs={}&metric={}&x={x}&buckets={}",
+                chunk.join(","),
+                encode(request.key),
+                request.buckets
+            );
+            decode(&self.get(&path).await?, &mut lines)?;
+        }
+        Ok(lines)
+    }
+    pub async fn load(
+        &self,
+        tab: usize,
+        x: String,
+        mut metric: String,
+        axes: [String; 4],
+        focus: String,
+        selection: super::Selection,
+        previous: Option<std::sync::Arc<[u8]>>,
+    ) -> Result<Option<Data>> {
+        // /runs is itself authenticated (401). Its descriptions include point
+        // counts, latest axes and statuses. Only poll with identical UI inputs.
+        let bytes = self.get("/api/runs").await?;
+        if previous.as_deref() == Some(&bytes) {
+            return Ok(None);
+        }
+        let mut response: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let mut runs = std::mem::take(response["runs"].as_array_mut().ok_or("Invalid runs")?);
+        // Unix ingestion assigns a transport name per connection, even on the same box.
+        // For runs that never sent RUN_END, only demote on initial load if > 1h behind wall
+        // clock (PufferLib uptime pauses during evals/checkpoints), and let State's live
+        // progress tracker refine active vs stopped on every subsequent poll.
+        let now = now_unix_secs();
+        for run in &mut runs {
+            if field(run, "box").starts_with("unix-") {
+                let b = field(&run["cfg"], "base.box");
+                run["box"] = serde_json::json!(if b.is_empty() { "local" } else { b });
+            }
+            if run["status"] == "running" {
+                let start_ns = run["start_unix_ns"].as_u64().unwrap_or(0);
+                let uptime = run["latest_uptime"].as_f64().unwrap_or(0.0);
+                if start_ns > 0 && now > 0.0 {
+                    let last_active = (start_ns as f64 / 1e9) + uptime;
+                    if now - last_active > 3600.0 {
+                        run["status"] = serde_json::json!("stopped");
+                    }
+                }
+            }
+        }
+        // Prioritize active runs first, then newest start_unix_ns, then most steps.
+        runs.sort_by(|a, b| {
+            let a_active = a["status"] == "running";
+            let b_active = b["status"] == "running";
+            b_active
+                .cmp(&a_active)
+                .then_with(|| {
+                    b["start_unix_ns"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .cmp(&a["start_unix_ns"].as_u64().unwrap_or(0))
+                })
+                .then_with(|| {
+                    b["latest_steps"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .cmp(&a["latest_steps"].as_u64().unwrap_or(0))
+                })
+                .then_with(|| id(a).cmp(id(b)))
+        });
+        let box_list = self
+            .json("/api/boxes")
+            .await
+            .ok()
+            .and_then(|v| v["boxes"].as_array().cloned())
+            .unwrap_or_default();
+        let boxes = if !box_list.is_empty() {
+            box_list.len()
+        } else {
+            runs.iter()
+                .map(|r| field(r, "box"))
+                .filter(|b| !b.is_empty() && *b != "local")
+                .collect::<BTreeSet<_>>()
+                .len()
+        };
+        let keys = runs.iter().flat_map(metrics).collect::<BTreeSet<_>>();
+        if !keys.contains(metric.as_str())
+            && let Some(k) = keys.get("score").or_else(|| keys.first())
+        {
+            metric = k.to_string()
+        }
+        let mut data = Data::default();
+        if let Some(r) = runs
+            .iter()
+            .find(|r| id(r) == focus && selection.visible(r))
+            .or_else(|| {
+                runs.iter().find(|r| {
+                    selection.visible(r)
+                        && !selection.excluded.contains(id(r))
+                        && r["status"] == "running"
+                })
+            })
+            .or_else(|| {
+                runs.iter()
+                    .find(|r| selection.visible(r) && r["status"] == "running")
+            })
+            .or_else(|| {
+                runs.iter()
+                    .find(|r| selection.visible(r) && r["has_eval"] == true)
+            })
+            .or_else(|| runs.iter().find(|r| selection.visible(r)))
+        {
+            let hash = id(r);
+            data.focus = hash.into();
+            if tab == 3 {
+                data.frame = self.get(&format!("/api/eval/latest?run={hash}")).await?;
+            }
+            if tab >= 3 {
+                data.checkpoints =
+                    self.json(&format!("/api/checkpoints?run={hash}")).await?["checkpoints"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+            }
+        }
+        let selected: Vec<_> = runs
+            .iter()
+            .filter(|r| selection.visible(r) && !selection.excluded.contains(id(r)))
+            .collect();
+        let mut jobs = vec![];
+        let mut series = BTreeMap::new();
+        let score_key = if keys.contains("env/score") {
+            "env/score"
+        } else {
+            "score"
+        };
+        let mut missing = runs
+            .iter()
+            .filter(|r| final_score(r).is_none() && metrics(r).any(|k| k == score_key))
+            .map(id)
+            .collect::<BTreeSet<_>>();
+        // On Overview, batch all active runs + the focused run into the same single
+        // /api/series request per metric so switching between live runs is 0ms instant.
+        let mut wall_hashes: Vec<&str> = Vec::new();
+        if !data.focus.is_empty() {
+            wall_hashes.push(data.focus.as_str());
+        }
+        for r in &runs {
+            if r["status"] == "running" && selection.visible(r) {
+                let h = id(r);
+                if h != data.focus.as_str() && wall_hashes.len() < 16 {
+                    wall_hashes.push(h);
+                }
+            }
+        }
+        for &key in &keys {
+            let hero = tab <= 1 && key == metric;
+            let axis = tab == 2 && axes.iter().any(|a| a == key) && key != score_key;
+            let (hashes, buckets) = if hero && tab == 0 {
+                (overview_hashes(&selected, &data.focus), 256)
+            } else if hero || axis {
+                (
+                    selected.iter().map(|r| id(r)).collect(),
+                    if hero { 512 } else { 256 },
+                )
+            } else if tab == 0 {
+                let metric_hashes: Vec<&str> = wall_hashes
+                    .iter()
+                    .copied()
+                    .filter(|&h| {
+                        runs.iter()
+                            .find(|r| id(r) == h)
+                            .is_some_and(|r| metrics(r).any(|m| m == key))
+                    })
+                    .collect();
+                (metric_hashes, 48)
+            } else {
+                continue;
+            };
+            if key == score_key {
+                for hash in &hashes {
+                    missing.remove(hash);
+                }
+            }
+            series.insert(key.to_owned(), Series::new());
+            if !hashes.is_empty() {
+                jobs.push(Request {
+                    key,
+                    hashes,
+                    buckets,
+                    scores_only: false,
+                });
+            }
+        }
+        // Do not mix sidebar-only fallback lines into the plotted selection.
+        if !missing.is_empty() {
+            jobs.push(Request {
+                key: score_key,
+                hashes: missing.into_iter().collect(),
+                buckets: 256,
+                scores_only: true,
+            });
+        }
+        let mut store = |job: &Request<'_>, lines: Series| {
+            if !job.scores_only {
+                series.insert(job.key.to_string(), lines);
+            } else {
+                data.scores.extend(
+                    lines
+                        .into_iter()
+                        .filter_map(|(hash, v)| Some((hash, v.last()?[3]))),
+                );
+            }
+        };
+        // Keep fan-out bounded even for runs with hundreds of custom metrics.
+        #[cfg(not(target_arch = "wasm32"))]
+        for batch in jobs.chunks(12) {
+            std::thread::scope(|scope| -> Result<()> {
+                let handles = batch
+                    .iter()
+                    .map(|job| {
+                        let x = &x;
+                        (job, scope.spawn(move || blocking(self.series(job, x))))
+                    })
+                    .collect::<Vec<_>>();
+                for (job, handle) in handles {
+                    store(job, handle.join().map_err(|_| "Series worker failed")??);
+                }
+                Ok(())
+            })?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        for job in jobs {
+            store(&job, self.series(&job, &x).await?);
+        }
+        Ok(Some(Data {
+            snapshot: bytes.into(),
+            runs,
+            series,
+            boxes,
+            box_list,
+            metric,
+            ..data
+        }))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn download(&self, path: String, name: String, size: Option<u64>) -> Result<String> {
+        let mut reader = self.request(&path, None).map_err(|e| e.to_string())?;
+        let mut file = std::fs::File::create_new(&name).map_err(|e| e.to_string())?;
+        match std::io::copy(&mut reader, &mut file) {
+            Ok(n) if size.is_none_or(|expected| n == expected) => (),
+            result => {
+                let _ = std::fs::remove_file(&name);
+                return Err(result
+                    .err()
+                    .map_or("Incomplete checkpoint".into(), |e| e.to_string()));
+            }
+        }
+        Ok(format!("Saved {name}"))
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub async fn download(&self, path: String, name: String, size: Option<u64>) -> Result<String> {
+        use wasm_bindgen::JsCast;
+        use web_sys::{Blob, HtmlAnchorElement, Url};
+        let bytes = self.get(&path).await?;
+        if size.is_some_and(|n| n != bytes.len() as u64) {
+            return Err("Incomplete checkpoint".into());
+        }
+        let parts = js_sys::Array::new();
+        parts.push(&js_sys::Uint8Array::from(bytes.as_slice()));
+        let err = |e| format!("{e:?}");
+        let url = Url::create_object_url_with_blob(
+            &Blob::new_with_u8_array_sequence(&parts).map_err(err)?,
+        )
+        .map_err(err)?;
+        let link: HtmlAnchorElement = web_sys::window()
+            .unwrap()
+            .document()
+            .unwrap()
+            .create_element("a")
+            .map_err(err)?
+            .unchecked_into();
+        link.set_href(&url);
+        link.set_download(&name);
+        link.click();
+        let _ = Url::revoke_object_url(&url);
+        Ok(format!("Downloaded {name}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn overview_sampling_preserves_focus_and_groups() {
+        let runs = (0..500)
+            .map(|i| serde_json::json!({"run_hash":i.to_string(),"env":if i<490 {"a"} else {"b"}}))
+            .collect::<Vec<_>>();
+        let selected = runs.iter().collect::<Vec<_>>();
+        let hashes = overview_hashes(&selected, "489");
+        assert_eq!(hashes.iter().collect::<BTreeSet<_>>().len(), 128);
+        assert!(hashes.contains(&"489"));
+        assert!(hashes.contains(&"490"));
+        assert_eq!(overview_hashes(&selected[..50], "49").len(), 50);
+    }
+    #[test]
+    fn pfs_arrays_preserve_hash_and_reject_truncation() {
+        let mut bytes = b"PFS1".to_vec();
+        for n in [1u32, 512, 0, 17, 0, 2, 100] {
+            bytes.extend(n.to_le_bytes());
+        }
+        for v in [1f32, 2., 4., 5., 8., 9., 6., 7.] {
+            bytes.extend(v.to_le_bytes());
+        }
+        let mut out = Series::new();
+        decode(&bytes, &mut out).unwrap();
+        assert_eq!(out["0000000000000011"][1], [2., 5., 9., 7.]);
+        for n in 0..bytes.len() {
+            assert!(decode(&bytes[..n], &mut out).is_err());
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "launch_tests.rs"]
+mod launch_tests;
