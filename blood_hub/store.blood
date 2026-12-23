@@ -1,0 +1,879 @@
+namespace blood_hub
+
+pub const MAGIC_PUF1: u32 = 826692944 // "PUF1" LE
+pub const MAGIC_PFS1: u32 = 827541072 // "PFS1" LE
+pub const MAGIC_PFS2: u32 = 844318288 // "PFS2" LE
+pub const NAN_BITS: u32 = 2143289344  // canonical qNaN
+
+pub fn read_u16_le(b: [u8], off: u64) -> u16 {
+    let a = b[off].to_u16()
+    let c = b[off + 1].to_u16()
+    a | (c << 8)
+}
+
+pub fn read_u32_le(b: [u8], off: u64) -> u32 {
+    let a = b[off].to_u32()
+    let c = b[off + 1].to_u32()
+    let d = b[off + 2].to_u32()
+    let e = b[off + 3].to_u32()
+    a | (c << 8) | (d << 16) | (e << 24)
+}
+
+pub fn read_u64_le(b: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(b, off).to_u64()
+    let hi = read_u32_le(b, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+pub fn hex_encode(b: [u8], off: u64, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n * 2)
+    let digits = "0123456789abcdef"
+    // Match Bend's wire.bend hex() order (MSB-first over the 8-byte key).
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let byte = b[off + i]
+        out.push_byte(digits.byte((byte >> 4).to_u64()))
+        out.push_byte(digits.byte((byte & 15).to_u64()))
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34) // '"'
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 34 {
+            out.push_str("\\\"")
+        } else if ch == 92 {
+            out.push_str("\\\\")
+        } else if ch == 10 {
+            out.push_str("\\n")
+        } else if ch == 13 {
+            out.push_str("\\r")
+        } else if ch == 9 {
+            out.push_str("\\t")
+        } else if ch < 32 {
+            out.push_str("\\u00")
+            let digits = "0123456789abcdef"
+            out.push_byte(digits.byte((ch >> 4).to_u64()))
+            out.push_byte(digits.byte((ch & 15).to_u64()))
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.push_byte(34)
+}
+
+pub fn utf8_lossy(b: [u8], off: u64, n: u64) -> str {
+    if n == 0 {
+        return ""
+    }
+    let slice = b[off..off + n]
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => {
+            let out = std.bytes.Bytes.with_capacity(n)
+            for i in 0..n {
+                let c = slice[i]
+                if c < 128 {
+                    out.push_byte(c)
+                } else {
+                    out.push_byte(63) // '?'
+                }
+            }
+            out.to_str() catch { std.Malformed { .. } => "" }
+        }
+    }
+}
+
+pub struct Column {
+    pub id: u32,
+    pub name: str,
+    pub vals: Vec<f32>,
+}
+
+pub struct Checkpoint {
+    pub path: str,
+    pub json: str,
+}
+
+pub struct Run {
+    pub hash: str,
+    pub raw_hash: Vec<u8>,
+    pub meta_json: str,
+    pub seq: u32,
+    pub has_seq: bool,
+    pub drops: u32,
+    pub ended: bool,
+    pub exit_reason: u32,
+    pub final_score: f32,
+    pub latest_steps: u64,
+    pub latest_uptime: f32,
+    pub latest_epoch: u32,
+    pub steps: Vec<u64>,
+    pub uptimes: Vec<f32>,
+    pub epochs: Vec<u32>,
+    pub cols: Vec<Column>,
+    pub checkpoints: Vec<Checkpoint>,
+    pub eval_frame: Vec<u8>,
+    pub eval_seq: u32,
+}
+
+pub fn Run.empty(hash: str, move raw_hash: Vec<u8>) -> Run {
+    Run {
+        hash: hash.clone(),
+        raw_hash: raw_hash,
+        meta_json: "\"run_id\":\"\",\"env\":\"\",\"host\":\"\",\"box\":\"\",\"start_unix_ns\":0,\"cfg\":{}",
+        seq: 0,
+        has_seq: false,
+        drops: 0,
+        ended: false,
+        exit_reason: 0,
+        final_score: 0.0,
+        latest_steps: 0,
+        latest_uptime: 0.0,
+        latest_epoch: 0,
+        steps: Vec.new(),
+        uptimes: Vec.new(),
+        epochs: Vec.new(),
+        cols: Vec.new(),
+        checkpoints: Vec.new(),
+        eval_frame: Vec.new(),
+        eval_seq: 0,
+    }
+}
+
+pub fn Run.coord_at(r: Run, idx: u64, mode: str) -> f32 {
+    if mode == "epoch" {
+        r.epochs[idx].to_f32()
+    } else if mode == "uptime" {
+        r.uptimes[idx]
+    } else {
+        r.steps[idx].to_f32()
+    }
+}
+
+pub struct Store {
+    pub runs: Vec<Run>,
+    pub by_hash: Map<str, u64>,
+    pub sources: Map<str, str>,
+    pub segment: u32,
+    pub offset: u64,
+}
+
+pub fn Store.new() -> Store {
+    Store {
+        runs: Vec.new(),
+        by_hash: Map.new(),
+        sources: Map.new(),
+        segment: 0,
+        offset: 0,
+    }
+}
+
+pub fn Store.segment_path(s: Store, base: str) -> str {
+    if s.segment == 0 {
+        base.clone()
+    } else {
+        "$base.${s.segment}"
+    }
+}
+
+pub fn Store.record_commit(mut s: Store, source: str, run_hash: str, n: u64) {
+    if !source.is_empty() && !run_hash.is_empty() {
+        s.sources.insert(source.clone(), run_hash.clone())
+    }
+    let pos = s.offset + n + 8 + source.len()
+    if pos >= 1073741824 {
+        s.segment += 1
+        s.offset = 0
+    } else {
+        s.offset = pos
+    }
+}
+
+pub fn Store.get_or_create_run(mut s: Store, hash: str, move raw: Vec<u8>) -> u64 {
+    if s.by_hash.lookup(hash) is .Some(idx) {
+        return idx
+    }
+    let idx = s.runs.len()
+    s.runs.push(Run.empty(hash.clone(), move raw))
+    s.by_hash.insert(hash.clone(), idx)
+    idx
+}
+
+/// Validate and ingest as many complete PUF1 frames from `buf` as possible.
+/// Returns `(bytes_used, last_run_hash)`.
+pub fn Store.ingest(mut s: Store, buf: [u8], source: str, cur_hash_in: str) -> (u64, str) {
+    let cur_hash = cur_hash_in.clone()
+    let len = buf.len()
+    let pos: u64 = 0
+    let box_name = first_split(source, "|")
+    while pos + 16 <= len {
+        let magic = read_u32_le(buf, pos)
+        let kind = buf[pos + 4]
+        let flags = buf[pos + 5]
+        let aux = read_u16_le(buf, pos + 6)
+        let plen = read_u32_le(buf, pos + 8).to_u64()
+        let seq = read_u32_le(buf, pos + 12)
+        if !validate_header(magic, kind, flags, aux, plen) || pos + 16 + plen > len {
+            break
+        }
+        let p_off = pos + 16
+        if !validate_payload(kind, buf, p_off, plen, flags, aux) {
+            break
+        }
+        if kind == 1 {
+            cur_hash = hex_encode(buf, p_off, 8)
+        }
+        if cur_hash.is_empty() {
+            break
+        }
+        let raw_h = if kind == 1 {
+            let v: Vec<u8> = Vec.with_capacity(8)
+            for k in 0..8 {
+                v.push(buf[p_off + k])
+            }
+            v
+        } else {
+            Vec.new()
+        }
+        let ridx = s.get_or_create_run(cur_hash.clone(), move raw_h)
+        apply_frame(mut s.runs[ridx], kind, flags, aux, seq, buf, p_off, plen, box_name)
+        pos += 16 + plen
+    }
+    (pos, cur_hash)
+}
+
+/// Count valid complete PUF1 bytes in `buf` without mutating any store (used by SSH puller).
+pub fn Store.scan_valid_bytes(buf: [u8]) -> u64 {
+    let len = buf.len()
+    let pos: u64 = 0
+    while pos + 16 <= len {
+        let magic = read_u32_le(buf, pos)
+        let kind = buf[pos + 4]
+        let flags = buf[pos + 5]
+        let aux = read_u16_le(buf, pos + 6)
+        let plen = read_u32_le(buf, pos + 8).to_u64()
+        if !validate_header(magic, kind, flags, aux, plen) || pos + 16 + plen > len {
+            break
+        }
+        if !validate_payload(kind, buf, pos + 16, plen, flags, aux) {
+            break
+        }
+        pos += 16 + plen
+    }
+    pos
+}
+
+/// Zero-copy mmap replay of `frames.log` (and rotated segments `.1`, `.2`, ...).
+pub fn Store.reload_journal(mut s: Store, base_path: str) needs { std.sys.Fs } {
+    loop {
+        let path = s.segment_path(base_path)
+        let fd_res = try std.sys.Fs.open(path, .Read)
+        let .Ok(fd) = fd_res else { break }
+        let map_res = try std.sys.Fs.mmap_ro_fd(fd)
+        let _ = try std.sys.Fs.close(move fd)
+        let .Ok(rmap) = map_res else { break }
+        let data = rmap.view_of()
+        let total = data.len()
+        let off: u64 = 0
+        let bad = false
+        while off + 8 <= total {
+            let k = read_u32_le(data, off).to_u64()
+            let n = read_u32_le(data, off + 4).to_u64()
+            if n == 0 || k + n > 2101248 || off + 8 + k + n > total {
+                bad = true
+                break
+            }
+            let src = utf8_lossy(data, off + 8, k)
+            let prev_hash = s.sources.lookup(src) ?? ""
+            let (used, next_hash) = s.ingest(data[off + 8 + k..off + 8 + k + n], src, prev_hash)
+            if used != n {
+                bad = true
+                break
+            }
+            if !src.is_empty() && !next_hash.is_empty() {
+                s.sources.insert(src.clone(), next_hash.clone())
+            }
+            off += 8 + k + n
+        }
+        let _ = try std.ReadMap.close(move rmap)
+        if bad && off < total {
+            if (try std.sys.Fs.open(path, .ReadWrite)) is .Ok(wfd) {
+                let _ = try std.sys.Fs.truncate(wfd, off)
+                let _ = try std.sys.Fs.close(move wfd)
+            }
+            s.offset = off
+            break
+        }
+        if off >= 1073741824 {
+            s.segment += 1
+            s.offset = 0
+        } else {
+            s.offset = off
+            break
+        }
+    }
+}
+
+pub fn Store.describe_runs_json(s: Store) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.runs.len() * 1024 + 64)
+    out.push_str("{\"runs\":[")
+    for i in 0..s.runs.len() {
+        if i > 0 {
+            out.push_byte(44)
+        }
+        write_run_json(mut out, s.runs[i])
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode `/api/series` (PFS1) for a list of run hashes and one metric.
+pub fn Store.encode_pfs1(s: Store, run_hashes: Vec<str>, metric: str, mode: str, target_in: u32, lo: f32, hi: f32) -> Vec<u8> {
+    let target: u64 = clamp_u64(target_in.to_u64(), 1, 4096)
+    let matched: Vec<u64> = Vec.new()
+    for i in 0..run_hashes.len() {
+        if s.by_hash.lookup(run_hashes[i]) is .Some(idx) {
+            matched.push(idx)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(16 + matched.len() * (16 + target * 16))
+    out.push_u32_le(MAGIC_PFS1)
+    out.push_u32_le(matched.len().to_u32())
+    out.push_u32_le(target.to_u32())
+    out.push_u32_le(0)
+    for i in 0..matched.len() {
+        let r = s.runs[matched[i]]
+        let cidx = find_col(r, metric)
+        let bs = if cidx is .Some(ci) {
+            downsample_col(r, ci, mode, target, lo, hi)
+        } else {
+            Vec.new()
+        }
+        if r.raw_hash.len() == 8 {
+            out.push_bytes(r.raw_hash.view_of())
+        } else {
+            out.push_u64_le(0)
+        }
+        out.push_u32_le(bs.len().to_u32())
+        out.push_u32_le(r.steps.len().to_u32())
+        write_buckets_soa(mut out, bs)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode `/api/run_series` (PFS2) for ALL metrics of a single run in one pass.
+pub fn Store.encode_pfs2(s: Store, run_hash: str, mode: str, target_in: u32) -> Vec<u8> {
+    let target: u64 = clamp_u64(target_in.to_u64(), 1, 512)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_u32_le(MAGIC_PFS2)
+    let .Some(ridx) = s.by_hash.lookup(run_hash) else {
+        out.push_u32_le(0)
+        out.push_u32_le(target.to_u32())
+        out.push_u32_le(0)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let r = s.runs[ridx]
+    let ncols = r.cols.len()
+    out.push_u32_le(ncols.to_u32())
+    out.push_u32_le(target.to_u32())
+    out.push_u32_le(0)
+    let tot = r.steps.len().to_u32()
+    for ci in 0..ncols {
+        let bs = downsample_col(r, ci, mode, target, std.f32.NEG_INFINITY, std.f32.INFINITY)
+        let name = r.cols[ci].name
+        out.push_u32_le(name.len().to_u32())
+        out.push_u32_le(bs.len().to_u32())
+        out.push_u32_le(tot)
+        out.push_u32_le(0)
+        out.push_str(name)
+        write_buckets_soa(mut out, bs)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn first_split(s: str, sep: str) -> str {
+    let idx = s.find(sep) catch { NotFound => return s.clone() }
+    s[0..idx].clone()
+}
+
+pub fn validate_header(magic: u32, kind: u8, flags: u8, aux: u16, plen: u64) -> bool {
+    if magic != MAGIC_PUF1 {
+        return false
+    }
+    if kind == 1 {
+        plen >= 24 && plen <= 262144
+    } else if kind == 2 {
+        plen >= 4 && plen <= 65536
+    } else if kind == 3 {
+        let wide = (flags & 1) != 0
+        let sparse = (flags & 2) != 0
+        let stride: u64 = (if wide { 8 } else { 4 }) + (if sparse { 2 } else { 0 })
+        aux <= 1023 && plen == 16 + aux.to_u64() * stride
+    } else if kind == 4 {
+        plen >= 32 && plen <= 65536
+    } else if kind == 5 {
+        plen >= 32 && plen <= 2097152
+    } else if kind == 6 {
+        plen == 24
+    } else {
+        false
+    }
+}
+
+priv fn validate_lengths(count: u64, buf: [u8], off_in: u64, left_in: u64, is_cfg: bool) -> bool {
+    let off = off_in
+    let left = left_in
+    for _ in 0..count {
+        if is_cfg {
+            if left < 4 { return false }
+            let k = read_u16_le(buf, off).to_u64()
+            let v = read_u16_le(buf, off + 2).to_u64()
+            let sz = 4 + k + v
+            if sz > left { return false }
+            off += sz
+            left -= sz
+        } else {
+            if left < 2 { return false }
+            let k = read_u16_le(buf, off).to_u64()
+            let sz = 2 + k
+            if sz > left { return false }
+            off += sz
+            left -= sz
+        }
+    }
+    left == 0
+}
+
+priv fn validate_payload(kind: u8, buf: [u8], p_off: u64, plen: u64, flags: u8, aux: u16) -> bool {
+    if kind == 1 {
+        let a = read_u16_le(buf, p_off + 16).to_u64()
+        let b = read_u16_le(buf, p_off + 18).to_u64()
+        let c = read_u16_le(buf, p_off + 20).to_u64()
+        let num = read_u16_le(buf, p_off + 22).to_u64()
+        let hdr = 24 + a + b + c
+        hdr <= plen && num <= 4096 && validate_lengths(num, buf, p_off + hdr, plen - hdr, true)
+    } else if kind == 2 {
+        let base_id = read_u16_le(buf, p_off).to_u64()
+        let num = read_u16_le(buf, p_off + 2).to_u64()
+        base_id + num <= 1023 && validate_lengths(num, buf, p_off + 4, plen - 4, false)
+    } else if kind == 3 {
+        let wide = (flags & 1) != 0
+        let sparse = (flags & 2) != 0
+        if !sparse {
+            return true
+        }
+        let stride: u64 = (if wide { 8 } else { 4 }) + 2
+        for i in 0..aux.to_u64() {
+            if read_u16_le(buf, p_off + 16 + i * stride) >= 1023 {
+                return false
+            }
+        }
+        true
+    } else if kind == 4 {
+        let a = read_u16_le(buf, p_off + 12).to_u64()
+        let b = read_u16_le(buf, p_off + 14).to_u64()
+        plen == 32 + a + b
+    } else if kind == 5 {
+        let fmt = buf[p_off + 16]
+        if fmt == 3 {
+            let w = read_u16_le(buf, p_off + 12).to_u64()
+            let h = read_u16_le(buf, p_off + 14).to_u64()
+            plen == 32 + w * h * 4
+        } else {
+            true
+        }
+    } else {
+        true
+    }
+}
+
+priv fn apply_frame(
+    mut r: Run,
+    kind: u8,
+    flags: u8,
+    aux: u16,
+    seq: u32,
+    buf: [u8],
+    p_off: u64,
+    plen: u64,
+    box_name: str,
+) {
+    if r.has_seq {
+        if seq <= r.seq {
+            return
+        }
+        if seq > r.seq + 1 {
+            r.drops += seq - r.seq - 1
+        }
+    }
+    r.seq = seq
+    r.has_seq = true
+    if kind == 1 {
+        let a = read_u16_le(buf, p_off + 16).to_u64()
+        let b = read_u16_le(buf, p_off + 18).to_u64()
+        let c = read_u16_le(buf, p_off + 20).to_u64()
+        let num = read_u16_le(buf, p_off + 22).to_u64()
+        let start_ns = read_u64_le(buf, p_off + 8)
+        let env_s = utf8_lossy(buf, p_off + 24, a)
+        let rid_s = utf8_lossy(buf, p_off + 24 + a, b)
+        let host_s = utf8_lossy(buf, p_off + 24 + a + b, c)
+        let meta = std.bytes.Bytes.with_capacity(256 + num * 32)
+        meta.push_str("\"run_id\":")
+        push_json_str(mut meta, rid_s)
+        meta.push_str(",\"env\":")
+        push_json_str(mut meta, env_s)
+        meta.push_str(",\"host\":")
+        push_json_str(mut meta, host_s)
+        meta.push_str(",\"box\":")
+        push_json_str(mut meta, box_name)
+        meta.push_str(",\"start_unix_ns\":")
+        meta.push_u64(start_ns)
+        meta.push_str(",\"cfg\":{")
+        let off = p_off + 24 + a + b + c
+        for i in 0..num {
+            if i > 0 { meta.push_byte(44) }
+            let kl = read_u16_le(buf, off).to_u64()
+            let vl = read_u16_le(buf, off + 2).to_u64()
+            let ks = utf8_lossy(buf, off + 4, kl)
+            let vs = utf8_lossy(buf, off + 4 + kl, vl)
+            push_json_str(mut meta, ks)
+            meta.push_byte(58)
+            push_json_str(mut meta, vs)
+            off += 4 + kl + vl
+        }
+        meta.push_byte(125)
+        r.meta_json = meta.to_str() catch { std.Malformed { .. } => r.meta_json.clone() }
+        r.ended = false
+    } else if kind == 2 {
+        let base_id = read_u16_le(buf, p_off).to_u32()
+        let num = read_u16_le(buf, p_off + 2).to_u64()
+        let off = p_off + 4
+        let n_rows = r.steps.len()
+        for i in 0..num {
+            let nl = read_u16_le(buf, off).to_u64()
+            let name = utf8_lossy(buf, off + 2, nl)
+            off += 2 + nl
+            let cid = base_id + i.to_u32()
+            let found = false
+            for ci in 0..r.cols.len() {
+                if r.cols[ci].name == name {
+                    r.cols[ci].id = cid
+                    found = true
+                } else if r.cols[ci].id == cid {
+                    r.cols[ci].id = 1023
+                }
+            }
+            if !found {
+                let vals: Vec<f32> = Vec.with_capacity(n_rows)
+                for _ in 0..n_rows {
+                    vals.push(std.f32.NAN)
+                }
+                r.cols.push(Column { id: cid, name: name, vals: move vals })
+            }
+        }
+    } else if kind == 3 {
+        let st = read_u64_le(buf, p_off)
+        let up = std.f32.from_bits(read_u32_le(buf, p_off + 8))
+        let ep = read_u32_le(buf, p_off + 12)
+        r.latest_steps = st
+        r.latest_uptime = up
+        r.latest_epoch = ep
+        r.ended = false
+        r.steps.push(st)
+        r.uptimes.push(up)
+        r.epochs.push(ep)
+        let wide = (flags & 1) != 0
+        let sparse = (flags & 2) != 0
+        // Decode row into a small stack/scratch map by metric id (max 1023).
+        let row_vals: Vec<f32> = Vec.with_capacity(1024)
+        for _ in 0..1024 {
+            row_vals.push(std.f32.NAN)
+        }
+        let off = p_off + 16
+        for i in 0..aux.to_u64() {
+            let id = if sparse {
+                let id_v = read_u16_le(buf, off).to_u64()
+                off += 2
+                id_v
+            } else {
+                i
+            }
+            let val = if wide {
+                let d = std.f64.from_bits(read_u64_le(buf, off))
+                off += 8
+                d.to_f32()
+            } else {
+                let f = std.f32.from_bits(read_u32_le(buf, off))
+                off += 4
+                f
+            }
+            if id < 1023 {
+                row_vals[id] = val
+            }
+        }
+        for ci in 0..r.cols.len() {
+            let cid = r.cols[ci].id.to_u64()
+            let v = if cid < 1023 { row_vals[cid] } else { std.f32.NAN }
+            r.cols[ci].vals.push(v)
+        }
+    } else if kind == 4 {
+        let st = read_u64_le(buf, p_off)
+        let ep = read_u32_le(buf, p_off + 8)
+        let nl = read_u16_le(buf, p_off + 12).to_u64()
+        let tl = read_u16_le(buf, p_off + 14).to_u64()
+        let fbytes = read_u64_le(buf, p_off + 16)
+        let mtime = read_u64_le(buf, p_off + 24)
+        let path = utf8_lossy(buf, p_off + 32, nl)
+        let tag = utf8_lossy(buf, p_off + 32 + nl, tl)
+        let ck_id = r.checkpoints.len()
+        let jb = std.bytes.Bytes.with_capacity(160 + path.len() + tag.len())
+        jb.push_str("{\"id\":")
+        jb.push_u64(ck_id)
+        jb.push_str(",\"path\":")
+        push_json_str(mut jb, path)
+        jb.push_str(",\"tag\":")
+        push_json_str(mut jb, tag)
+        jb.push_str(",\"agent_steps\":")
+        jb.push_u64(st)
+        jb.push_str(",\"epoch\":")
+        jb.push_u64(ep.to_u64())
+        jb.push_str(",\"file_bytes\":")
+        jb.push_u64(fbytes)
+        jb.push_str(",\"mtime_ns\":")
+        jb.push_u64(mtime)
+        jb.push_str(",\"download_url\":\"/api/checkpoints/download?run=")
+        jb.push_str(r.hash)
+        jb.push_str("&id=")
+        jb.push_u64(ck_id)
+        jb.push_str("\"}")
+        let js = jb.to_str() catch { std.Malformed { .. } => "{}" }
+        r.checkpoints.push(Checkpoint { path: path, json: js })
+    } else if kind == 5 {
+        let frame = std.bytes.Bytes.with_capacity(16 + plen)
+        frame.push_u32_le(MAGIC_PUF1)
+        frame.push_byte(5)
+        frame.push_byte(flags)
+        frame.push_u16_le(aux)
+        frame.push_u32_le(plen.to_u32())
+        frame.push_u32_le(seq)
+        frame.push_bytes(buf[p_off..p_off + plen])
+        r.eval_frame = std.bytes.Bytes.into_vec(move frame)
+        r.eval_seq = seq
+    } else if kind == 6 {
+        r.latest_steps = read_u64_le(buf, p_off)
+        r.latest_uptime = std.f32.from_bits(read_u32_le(buf, p_off + 8))
+        r.latest_epoch = read_u32_le(buf, p_off + 12)
+        r.exit_reason = read_u32_le(buf, p_off + 16)
+        r.final_score = std.f32.from_bits(read_u32_le(buf, p_off + 20))
+        r.ended = true
+    }
+}
+
+priv fn push_f32_json(mut out: std.bytes.Bytes, v: f32) {
+    if std.f32.is_finite(v) {
+        out.push_str(std.text.show(v))
+    } else {
+        out.push_str("null")
+    }
+}
+
+priv fn write_run_json(mut out: std.bytes.Bytes, r: Run) {
+    out.push_str("{\"run_hash\":")
+    push_json_str(mut out, r.hash)
+    out.push_byte(44)
+    out.push_str(r.meta_json)
+    out.push_str(",\"status\":")
+    let st = if !r.ended {
+        "running"
+    } else if r.exit_reason == 1 {
+        "early_stop"
+    } else if r.exit_reason == 2 {
+        "nan"
+    } else if r.exit_reason == 3 {
+        "sig"
+    } else {
+        "done"
+    }
+    push_json_str(mut out, st)
+    out.push_str(",\"exit_reason\":")
+    out.push_u64(r.exit_reason.to_u64())
+    out.push_str(",\"final_score\":")
+    push_f32_json(mut out, r.final_score)
+    out.push_str(",\"latest_steps\":")
+    out.push_u64(r.latest_steps)
+    out.push_str(",\"latest_uptime\":")
+    push_f32_json(mut out, r.latest_uptime)
+    out.push_str(",\"latest_epoch\":")
+    out.push_u64(r.latest_epoch.to_u64())
+    out.push_str(",\"total_points\":")
+    out.push_u64(r.steps.len())
+    out.push_str(",\"drops\":")
+    out.push_u64(r.drops.to_u64())
+    out.push_str(",\"metrics\":[")
+    for i in 0..r.cols.len() {
+        if i > 0 { out.push_byte(44) }
+        push_json_str(mut out, r.cols[i].name)
+    }
+    out.push_str("],\"num_checkpoints\":")
+    out.push_u64(r.checkpoints.len())
+    out.push_str(",\"has_eval\":")
+    out.push_str(if r.eval_frame.is_empty() { "false" } else { "true" })
+    out.push_str(",\"eval_seq\":")
+    out.push_u64(r.eval_seq.to_u64())
+    out.push_byte(125)
+}
+
+@derive(Copy)
+priv struct BucketOut {
+    pub x: f32,
+    pub lo: f32,
+    pub hi: f32,
+    pub mean: f32,
+}
+
+priv fn find_col(r: Run, name: str) -> Option<u64> {
+    for i in 0..r.cols.len() {
+        if r.cols[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn downsample_col(r: Run, ci: u64, mode: str, target: u64, x_lo: f32, x_hi: f32) -> Vec<BucketOut> {
+    let vals = r.cols[ci].vals.view_of()
+    let n = r.steps.len()
+    let m = vals.len()
+    let len = if n < m { n } else { m }
+    if len == 0 {
+        return Vec.new()
+    }
+    // Find [start, end) range within [x_lo, x_hi]
+    let start: u64 = 0
+    while start < len && r.coord_at(start, mode) < x_lo {
+        start += 1
+    }
+    let end: u64 = len
+    while end > start && r.coord_at(end - 1, mode) > x_hi {
+        end -= 1
+    }
+    let span = end - start
+    if span == 0 {
+        return Vec.new()
+    }
+    if span <= target {
+        let out: Vec<BucketOut> = Vec.with_capacity(span)
+        for i in start..end {
+            let v = vals[i]
+            if std.f32.is_finite(v) {
+                let x = r.coord_at(i, mode)
+                out.push(BucketOut { x: x, lo: v, hi: v, mean: v })
+            }
+        }
+        return out
+    }
+    let out: Vec<BucketOut> = Vec.with_capacity(target)
+    for b in 0..target {
+        let a = start + (b * span) / target
+        let e = start + ((b + 1) * span) / target
+        if e <= a {
+            continue
+        }
+        let lo: f32 = std.f32.INFINITY
+        let hi: f32 = std.f32.NEG_INFINITY
+        let sum: f64 = 0.0
+        let cnt: u64 = 0
+        for i in a..e {
+            let v = vals[i]
+            if std.f32.is_finite(v) {
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+                sum += v.to_f64()
+                cnt += 1
+            }
+        }
+        if cnt > 0 {
+            let xa = r.coord_at(a, mode)
+            let xe = r.coord_at(e - 1, mode)
+            let xmid = xa + (xe - xa) * 0.5
+            let mean = (sum / cnt.to_f64()).to_f32()
+            out.push(BucketOut { x: xmid, lo: lo, hi: hi, mean: mean })
+        }
+    }
+    out
+}
+
+priv fn write_buckets_soa(mut out: std.bytes.Bytes, bs: Vec<BucketOut>) {
+    for i in 0..bs.len() { out.push_u32_le(std.f32.to_bits(bs[i].x)) }
+    for i in 0..bs.len() { out.push_u32_le(std.f32.to_bits(bs[i].lo)) }
+    for i in 0..bs.len() { out.push_u32_le(std.f32.to_bits(bs[i].hi)) }
+    for i in 0..bs.len() { out.push_u32_le(std.f32.to_bits(bs[i].mean)) }
+}
+
+test "puf1 ingest and pfs1/pfs2 encode" {
+    let b = std.bytes.Bytes.new()
+    // RUN_START (kind=1)
+    let p1 = std.bytes.Bytes.new()
+    p1.push_u64_le(17) // raw hash
+    p1.push_u64_le(1000) // start_unix_ns
+    p1.push_u16_le(7) // env "craftax"
+    p1.push_u16_le(3) // run_id "r01"
+    p1.push_u16_le(4) // host "host"
+    p1.push_u16_le(0) // 0 cfg
+    p1.push_str("craftaxr01host")
+    b.push_u32_le(MAGIC_PUF1)
+    b.push_byte(1)
+    b.push_byte(0)
+    b.push_u16_le(0)
+    b.push_u32_le(p1.len().to_u32())
+    b.push_u32_le(1)
+    b.push_bytes(p1.view_of())
+
+    // SCHEMA (kind=2): metric 0 = "env/score"
+    let p2 = std.bytes.Bytes.new()
+    p2.push_u16_le(0)
+    p2.push_u16_le(1)
+    p2.push_u16_le(9)
+    p2.push_str("env/score")
+    b.push_u32_le(MAGIC_PUF1)
+    b.push_byte(2)
+    b.push_byte(0)
+    b.push_u16_le(0)
+    b.push_u32_le(p2.len().to_u32())
+    b.push_u32_le(2)
+    b.push_bytes(p2.view_of())
+
+    // METRICS (kind=3): steps=100, val=42.5
+    let p3 = std.bytes.Bytes.new()
+    p3.push_u64_le(100)
+    p3.push_u32_le(std.f32.to_bits(1.5))
+    p3.push_u32_le(1)
+    p3.push_u32_le(std.f32.to_bits(42.5))
+    b.push_u32_le(MAGIC_PUF1)
+    b.push_byte(3)
+    b.push_byte(0)
+    b.push_u16_le(1)
+    b.push_u32_le(p3.len().to_u32())
+    b.push_u32_le(3)
+    b.push_bytes(p3.view_of())
+
+    let st = Store.new()
+    let (used, h) = st.ingest(b.view_of(), "box1|p.puf", "")
+    assert used == b.len()
+    assert h == "0000000000000011"
+    assert st.runs.len() == 1
+    assert st.runs[0].steps.len() == 1
+    let pfs1 = st.encode_pfs1([h.clone()], "env/score", "steps", 48, std.f32.NEG_INFINITY, std.f32.INFINITY)
+    assert read_u32_le(pfs1.view_of(), 0) == MAGIC_PFS1
+    assert read_u32_le(pfs1.view_of(), 4) == 1
+    let pfs2 = st.encode_pfs2(h, "steps", 48)
+    assert read_u32_le(pfs2.view_of(), 0) == MAGIC_PFS2
+    assert read_u32_le(pfs2.view_of(), 4) == 1
+}

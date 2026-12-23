@@ -13,3 +13,5 @@ __pycache__/
 *.tmp
 .DS_Store
 Thumbs.db
+
+blood_hub/.blood/

@@ -1,0 +1,792 @@
+namespace blood_hub
+
+pub struct Config {
+    pub host: str,
+    pub port: u16,
+    pub data_dir: str,
+    pub journal_path: str,
+    pub puf_dir: str,
+    pub socket_path: str,
+    pub checkpoint_dir: str,
+    pub ui_dir: str,
+    pub eval_allow: Vec<str>,
+    pub admin_token: str,
+    pub read_token: str,
+    pub local_no_auth: bool,
+    pub require_auth: bool,
+    pub share: bool,
+    pub r2_cmd: str,
+    pub home: str,
+}
+
+pub struct Reply {
+    pub code: u32,
+    pub mime: str,
+    pub extra: str,
+    pub body: Vec<u8>,
+    pub file_path: str,
+    pub file_off: u64,
+    pub file_len: u64,
+}
+
+pub fn reply_bytes(code: u32, mime: str, extra: str, move body: Vec<u8>) -> Reply {
+    let n = body.len()
+    Reply { code: code, mime: mime.clone(), extra: extra.clone(), body: move body, file_path: "", file_off: 0, file_len: n }
+}
+
+pub fn reply_json(code: u32, extra: str, s: str) -> Reply {
+    reply_bytes(code, "application/json", extra, std.bytes.of_str(s))
+}
+
+pub fn reply_bin(code: u32, move b: Vec<u8>) -> Reply {
+    reply_bytes(code, "application/octet-stream", "", move b)
+}
+
+pub fn reply_err(code: u32) -> Reply {
+    let msg = reason_phrase(code)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":")
+    push_json_str(mut out, msg)
+    out.push_byte(125)
+    reply_bytes(code, "application/json", "", std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn reason_phrase(code: u32) -> str {
+    if code == 200 { "OK" }
+    else if code == 204 { "No Content" }
+    else if code == 206 { "Partial Content" }
+    else if code == 303 { "See Other" }
+    else if code == 400 { "Bad Request" }
+    else if code == 401 { "Unauthorized" }
+    else if code == 403 { "Forbidden" }
+    else if code == 404 { "Not Found" }
+    else if code == 413 { "Content Too Large" }
+    else if code == 416 { "Range Not Satisfiable" }
+    else { "Internal Server Error" }
+}
+
+pub fn mime_for(path: str) -> str {
+    if path.ends_with(".js") || path.ends_with(".mjs") { "text/javascript" }
+    else if path.ends_with(".wasm") { "application/wasm" }
+    else if path.ends_with(".json") { "application/json" }
+    else if path.ends_with(".ico") { "image/x-icon" }
+    else if path.ends_with(".css") { "text/css" }
+    else if path.ends_with(".html") { "text/html" }
+    else if path.ends_with(".svg") { "image/svg+xml" }
+    else if path.ends_with(".png") { "image/png" }
+    else { "application/octet-stream" }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn hex_val(b: u8) -> u32 {
+    if b >= 48 && b <= 57 { (b - 48).to_u32() }
+    else if b >= 97 && b <= 102 { (b - 87).to_u32() }
+    else if b >= 65 && b <= 70 { (b - 55).to_u32() }
+    else { 256 }
+}
+
+pub fn url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 37 && i + 2 < n { // '%'
+            let hi = hex_val(s.byte(i + 1))
+            let lo = hex_val(s.byte(i + 2))
+            if hi < 16 && lo < 16 {
+                out.push_byte((hi * 16 + lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        if b == 43 { // '+'
+            out.push_byte(32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 3)
+    let digits = "0123456789abcdef"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 45 || b == 95 || b == 46
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_byte(digits.byte((b >> 4).to_u64()))
+            out.push_byte(digits.byte((b & 15).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn parse_query(qs: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    if qs.is_empty() {
+        return m
+    }
+    let parts = qs.split("&")
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() { continue }
+        let eq = p.find("=") catch { NotFound => p.len() }
+        if eq < p.len() {
+            let k = url_decode(p[0..eq].clone())
+            let v = url_decode(p[eq + 1..p.len()].clone())
+            m.insert(k, v)
+        } else {
+            m.insert(url_decode(p.clone()), "")
+        }
+    }
+    m
+}
+
+pub fn find_header_end(buf: [u8]) -> Option<u64> {
+    let n = buf.len()
+    if n < 4 {
+        return .None
+    }
+    for i in 0..(n - 3) {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+pub fn json_str_field(body: [u8], key: str) -> str {
+    let cur = std.json.Cursor.new(body)
+    let f = cur.field(key) catch { std.json.Bad { .. } => return "" }
+    f.as_str() catch { std.json.Bad { .. } => "" }
+}
+
+pub fn json_u64_field(body: [u8], key: str) -> Option<u64> {
+    let cur = std.json.Cursor.new(body)
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let n = f.as_u64() catch { std.json.Bad { .. } => return .None }
+    .Some(n)
+}
+
+pub fn append_journal(path: str, source: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let rec = std.bytes.Bytes.with_capacity(8 + source.len() + data.len())
+    rec.push_u32_le(source.len().to_u32())
+    rec.push_u32_le(data.len().to_u32())
+    rec.push_str(source)
+    rec.push_bytes(data)
+    let wr = try std.sys.Fs.write_all(fd, rec.view_of())
+    let _ = try std.sys.Fs.close(move fd)
+    wr?
+}
+
+pub fn push_frames(
+    db: std.sync.Shared<std.sync.Mutex<Store>>,
+    cfg: Config,
+    source: str,
+    data: [u8],
+    allow_partial: bool,
+) -> u64 needs { std.sys.Fs } {
+    if data.is_empty() {
+        return 0
+    }
+    std.sync.Shared.with_mutex(db) { mut st =>
+        let prev = st.sources.lookup(source) ?? ""
+        let (used, next_h) = st.ingest(data, source, prev)
+        let ok = used > 0 && (allow_partial || used == data.len())
+        if !ok {
+            return 0
+        }
+        let seg = st.segment_path(cfg.journal_path)
+        let _ = try append_journal(seg, source, data[0..used])
+        st.record_commit(source, next_h, used)
+        used
+    }
+}
+
+priv fn cookie_role(cookie_hdr: str, read_tok: str, admin_tok: str) -> Role {
+    if cookie_hdr.is_empty() {
+        return .None
+    }
+    let parts = cookie_hdr.split(";")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.starts_with("puf_session=") {
+            let tok = p[12..p.len()].trim()
+            let role = classify_role(read_tok, admin_tok, tok)
+            if authorize(role, .Read) {
+                return role
+            }
+        }
+    }
+    .None
+}
+
+priv fn role_name(role: Role) -> str {
+    if role == .Admin { "admin" } else { "read" }
+}
+
+priv fn session_cookie(tok: str, share: bool) -> str {
+    let sec = if share { "; Secure" } else { "" }
+    "Set-Cookie: puf_session=$tok; HttpOnly; SameSite=Lax; Path=/$sec\r\n"
+}
+
+priv fn load_first_file(paths: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    for i in 0..paths.len() {
+        if (try std.sys.Fs.read(paths[i])) is .Ok(bytes) {
+            if !bytes.is_empty() {
+                return .Some(bytes)
+            }
+        }
+    }
+    .None
+}
+
+priv fn sandbox_file(root: str, raw_path: str, range_hdr: str, is_ui: bool) -> Reply needs { std.sys.Fs } {
+    if root.is_empty() {
+        return reply_err(403)
+    }
+    let prefix = "$root/"
+    let rel = if raw_path.starts_with(prefix) { raw_path[prefix.len()..raw_path.len()].clone() } else { raw_path.clone() }
+    if !is_safe_rel_path(rel) {
+        return reply_err(403)
+    }
+    let base = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => return reply_err(403) }
+    let full = std.sys.Fs.resolve("$root/$rel") catch { std.sys.IoError { .. } => return reply_err(404) }
+    if !is_contained_root(base, full) {
+        return reply_err(403)
+    }
+    let fd = std.sys.Fs.open(full, .Read) catch { std.sys.IoError { .. } => return reply_err(404) }
+    let fsize = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => 0 }
+    let _ = try std.sys.Fs.close(move fd)
+    let kind = if is_ui { mime_for(full) } else { "application/octet-stream" }
+    if range_hdr.is_empty() {
+        return Reply {
+            code: 200,
+            mime: kind,
+            extra: "Accept-Ranges: bytes\r\n",
+            body: Vec.new(),
+            file_path: full,
+            file_off: 0,
+            file_len: fsize,
+        }
+    }
+    if !range_hdr.starts_with("bytes=") || fsize == 0 {
+        return reply_json(416, "Content-Range: bytes */$fsize\r\n", "{}")
+    }
+    let spec = range_hdr[6..range_hdr.len()]
+    let dash = spec.find("-") catch { NotFound => return reply_json(416, "Content-Range: bytes */$fsize\r\n", "{}") }
+    let ls = spec[0..dash].trim()
+    let rs = spec[dash + 1..spec.len()].trim()
+    let a: u64 = 0
+    let b: u64 = fsize - 1
+    if ls.is_empty() {
+        let suf = std.num.parse_u64(rs) catch {
+            std.Malformed { .. } => return reply_json(416, "Content-Range: bytes */$fsize\r\n", "{}"),
+            std.Overflow { .. } => return reply_json(416, "Content-Range: bytes */$fsize\r\n", "{}"),
+        }
+        a = if suf >= fsize { 0 } else { fsize - suf }
+    } else {
+        a = std.num.parse_u64(ls) catch {
+            std.Malformed { .. } => return reply_json(416, "Content-Range: bytes */$fsize\r\n", "{}"),
+            std.Overflow { .. } => return reply_json(416, "Content-Range: bytes */$fsize\r\n", "{}"),
+        }
+        if !rs.is_empty() {
+            let parsed_b = std.num.parse_u64(rs) catch {
+                std.Malformed { .. } => return reply_json(416, "Content-Range: bytes */$fsize\r\n", "{}"),
+                std.Overflow { .. } => return reply_json(416, "Content-Range: bytes */$fsize\r\n", "{}"),
+            }
+            b = if parsed_b >= fsize { fsize - 1 } else { parsed_b }
+        }
+    }
+    if a > b || a >= fsize {
+        return reply_json(416, "Content-Range: bytes */$fsize\r\n", "{}")
+    }
+    Reply {
+        code: 206,
+        mime: "application/octet-stream",
+        extra: "Content-Range: bytes $a-$b/$fsize\r\nAccept-Ranges: bytes\r\n",
+        body: Vec.new(),
+        file_path: full,
+        file_off: a,
+        file_len: b - a + 1,
+    }
+}
+
+priv fn list_boxes_reply(db: std.sync.Shared<std.sync.Mutex<Store>>, home: str) -> Reply needs { std.sys.Fs } {
+    let conf_text = std.sys.Fs.read_text("$home/.config/puffertel/boxes.conf") catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"boxes\":[")
+    let lines = conf_text.lines()
+    let first = true
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("#") { continue }
+        let sp = ln.find(" ") catch { NotFound => continue }
+        let name = ln[0..sp].trim()
+        let rest = ln[sp + 1..ln.len()].trim()
+        let sp2 = rest.find(" ") catch { NotFound => rest.len() }
+        let uri = rest[0..sp2].trim()
+        let key = if sp2 < rest.len() { rest[sp2 + 1..rest.len()].trim() } else { "" }
+        if !first { out.push_byte(44) }
+        first = false
+        out.push_str("{\"name\":")
+        push_json_str(mut out, name)
+        out.push_str(",\"uri\":")
+        push_json_str(mut out, uri)
+        out.push_str(",\"key\":")
+        push_json_str(mut out, key)
+        out.push_byte(125)
+    }
+    out.push_str("],\"streams\":[")
+    let stream_pairs: Vec<(str, str)> = std.sync.Shared.with_mutex(db) { st =>
+        let pairs: Vec<(str, str)> = Vec.new()
+        let ks = st.sources.keys_view()
+        for i in 0..ks.len() {
+            let k = ks[i]
+            let v = st.sources.lookup(k) ?? ""
+            let b = first_split_http(k, "|")
+            pairs.push((b, v))
+        }
+        pairs
+    }
+    for i in 0..stream_pairs.len() {
+        if i > 0 { out.push_byte(44) }
+        let (bn, rh) = stream_pairs[i]
+        out.push_str("{\"name\":")
+        push_json_str(mut out, bn)
+        out.push_str(",\"run\":")
+        push_json_str(mut out, rh)
+        out.push_byte(125)
+    }
+    out.push_str("]}")
+    reply_bytes(200, "application/json", "", std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn first_split_http(s: str, sep: str) -> str {
+    let idx = s.find(sep) catch { NotFound => return s.clone() }
+    s[0..idx].clone()
+}
+
+priv fn run_puffertel_cli(home: str, args: Vec<str>) -> Reply needs { std.sys.Process } {
+    let cmd = std.sys.command("$home/.local/bin/puffertel")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.timeout(mut cmd, 15000000000) // 15s
+    let res = try std.sys.Process.run_status(cmd)
+    let .Ok(out) = res else { return reply_err(400) }
+    if out.status is .Code { code: 0 } {
+        reply_json(200, "", "{\"ok\":true}")
+    } else {
+        reply_err(400)
+    }
+}
+
+pub fn dispatch(
+    db: std.sync.Shared<std.sync.Mutex<Store>>,
+    cfg: Config,
+    method: str,
+    target: str,
+    headers: Map<str, str>,
+    body: [u8],
+    is_loopback: bool,
+) -> Reply needs { std.sys.Fs, std.sys.Process } {
+    let qpos = target.find("?") catch { NotFound => target.len() }
+    let path = url_decode(target[0..qpos].clone())
+    let qs = if qpos < target.len() { target[qpos + 1..target.len()].clone() } else { "" }
+    let q = parse_query(qs)
+    let is_head = method == "HEAD"
+    let is_static = (is_head || method == "GET") && (path == "/" || path.starts_with("/assets/"))
+    if is_static {
+        let rel = if path == "/" { "index.html" } else { path[1..path.len()] }
+        let range = headers.lookup("range") ?? ""
+        return sandbox_file(cfg.ui_dir, rel, range, true)
+    }
+    if method == "POST" && path == "/auth/logout" {
+        return reply_json(200, session_cookie("; Max-Age=0", cfg.share), "{}")
+    }
+    if method == "GET" && path == "/auth/login" {
+        let tok = q.lookup("token") ?? ""
+        let role = classify_role(cfg.read_token, cfg.admin_token, tok)
+        if role == .None { return reply_err(401) }
+        return reply_json(303, "${session_cookie(tok, cfg.share)}Location: /\r\n", "{}")
+    }
+    if method == "POST" && path == "/auth/login" {
+        let tok = json_str_field(body, "token")
+        let role = classify_role(cfg.read_token, cfg.admin_token, tok)
+        if role == .None { return reply_err(401) }
+        return reply_json(200, session_cookie(tok, cfg.share), "{\"role\":\"${role_name(role)}\"}")
+    }
+
+    let has_proxy = headers.contains("x-forwarded-host")
+        || headers.contains("x-forwarded-proto")
+        || headers.contains("x-forwarded-for")
+        || headers.contains("cf-connecting-ip")
+        || headers.contains("forwarded")
+        || headers.contains("x-real-ip")
+    let local_ok = local_admin(is_loopback, cfg.local_no_auth || cfg.host == "127.0.0.1", has_proxy, cfg.share || cfg.require_auth)
+    let auth_hdr = headers.lookup("authorization") ?? ""
+    let auth_low = ascii_lower(auth_hdr)
+    let given_role = if auth_low.starts_with("bearer ") {
+        classify_role(cfg.read_token, cfg.admin_token, auth_hdr[7..auth_hdr.len()].trim())
+    } else {
+        cookie_role(headers.lookup("cookie") ?? "", cfg.read_token, cfg.admin_token)
+    }
+    let role: Role = if local_ok { .Admin } else { given_role }
+    let needs_admin = path == "/api/eval/start"
+        || path == "/ingest/puf1"
+        || path == "/api/boxes/add"
+        || path == "/api/boxes/remove"
+    let act: Action = if needs_admin { .Admin } else { .Read }
+    if role == .None {
+        return reply_err(401)
+    }
+    if !authorize(role, act) {
+        return reply_err(403)
+    }
+
+    if method == "GET" && path == "/api/me" {
+        let req = if local_ok { "false" } else { "true" }
+        return reply_json(200, "", "{\"role\":\"${role_name(role)}\",\"auth_required\":$req}")
+    }
+    if method == "POST" && path == "/ingest/puf1" {
+        let bx = q.lookup("box") ?? ""
+        let box_s = if bx.is_empty() { "push" } else { bx }
+        let stream = q.lookup("stream") ?? ""
+        let src = if stream.is_empty() { box_s } else { "$box_s|$stream" }
+        if src.len() > 1024 {
+            return reply_err(400)
+        }
+        let used = push_frames(db, cfg, src, body, false)
+        if used == 0 {
+            return reply_err(400)
+        }
+        return reply_json(200, "", "{\"ok\":true}")
+    }
+    if method == "GET" && path == "/api/runs" {
+        let json_bytes = std.sync.Shared.with_mutex(db) { st => st.describe_runs_json() }
+        return reply_bytes(200, "application/json", "", move json_bytes)
+    }
+    if method == "GET" && path == "/api/boxes" {
+        return list_boxes_reply(db, cfg.home)
+    }
+    if method == "POST" && path == "/api/boxes/add" {
+        let name = json_str_field(body, "name").trim()
+        let host = json_str_field(body, "host").trim()
+        let port = json_str_field(body, "port").trim()
+        let puf = json_str_field(body, "puf_dir").trim()
+        let key = json_str_field(body, "key").trim()
+        let args: Vec<str> = ["add-box", name, host, port, puf]
+        if !key.is_empty() { args.push(key) }
+        return run_puffertel_cli(cfg.home, args)
+    }
+    if method == "POST" && path == "/api/boxes/remove" {
+        let name = json_str_field(body, "name").trim()
+        return run_puffertel_cli(cfg.home, ["remove-box", name])
+    }
+    if method == "GET" && path == "/api/view" {
+        let run_id = q.lookup("run") ?? ""
+        let run_hash = q.lookup("hash") ?? ""
+        let env_name = q.lookup("env") ?? ""
+        let base = "${cfg.home}/.config/puffertel/views"
+        let paths: Vec<str> = Vec.new()
+        if safe_key(run_id) { paths.push("$base/runs/$run_id.json") }
+        if safe_key(run_hash) { paths.push("$base/runs/$run_hash.json") }
+        if safe_key(env_name) { paths.push("$base/envs/$env_name.json") }
+        paths.push("$base/global.json")
+        if load_first_file(paths) is .Some(bytes) {
+            return reply_bytes(200, "application/json", "", move bytes)
+        }
+        return reply_json(200, "", "{}")
+    }
+    if method == "GET" && path == "/api/report" {
+        let run_id = q.lookup("run") ?? ""
+        let run_hash = q.lookup("hash") ?? ""
+        let base = "${cfg.home}/.local/share/puffertel/data/reports"
+        let paths: Vec<str> = Vec.new()
+        if safe_key(run_id) { paths.push("$base/$run_id.json") }
+        if safe_key(run_hash) { paths.push("$base/$run_hash.json") }
+        if safe_key(run_id) { paths.push("$base/$run_id.md") }
+        if safe_key(run_hash) { paths.push("$base/$run_hash.md") }
+        if load_first_file(paths) is .Some(bytes) {
+            let txt = utf8_lossy(bytes.view_of(), 0, bytes.len())
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"text\":")
+            push_json_str(mut out, txt)
+            out.push_byte(125)
+            return reply_bytes(200, "application/json", "", std.bytes.Bytes.into_vec(move out))
+        }
+        return reply_json(200, "", "{\"text\":\"\"}")
+    }
+    if method == "GET" && path == "/api/experiments" {
+        let p = "${cfg.home}/.local/share/puffertel/data/experiments.json"
+        if (try std.sys.Fs.read(p)) is .Ok(bytes) {
+            if !bytes.is_empty() {
+                return reply_bytes(200, "application/json", "", move bytes)
+            }
+        }
+        return reply_json(200, "", "{}")
+    }
+    if method == "GET" && path == "/api/series" {
+        let runs_q = q.lookup("runs") ?? ""
+        let run_hashes = if runs_q.is_empty() { Vec.new() } else { runs_q.split(",") }
+        let metric = q.lookup("metric") ?? ""
+        let mode = q.lookup("x") ?? "steps"
+        let b_str = q.lookup("buckets") ?? "512"
+        let buckets = (std.num.parse_u64(b_str) catch { std.Malformed { .. } => 512, std.Overflow { .. } => 512 }).to_u32()
+        let lo = if q.lookup("x_min") is .Some(s) {
+            (std.num.parse_f64(s) catch { std.Malformed { .. } => std.f64.NEG_INFINITY }).to_f32()
+        } else {
+            std.f32.NEG_INFINITY
+        }
+        let hi = if q.lookup("x_max") is .Some(s) {
+            (std.num.parse_f64(s) catch { std.Malformed { .. } => std.f64.INFINITY }).to_f32()
+        } else {
+            std.f32.INFINITY
+        }
+        let bin = std.sync.Shared.with_mutex(db) { st => st.encode_pfs1(run_hashes, metric, mode, buckets, lo, hi) }
+        return reply_bin(200, move bin)
+    }
+    if method == "GET" && path == "/api/run_series" {
+        let run_h = q.lookup("run") ?? ""
+        let mode = q.lookup("x") ?? "steps"
+        let b_str = q.lookup("buckets") ?? "48"
+        let buckets = (std.num.parse_u64(b_str) catch { std.Malformed { .. } => 48, std.Overflow { .. } => 48 }).to_u32()
+        let bin = std.sync.Shared.with_mutex(db) { st => st.encode_pfs2(run_h, mode, buckets) }
+        return reply_bin(200, move bin)
+    }
+    if method == "GET" && path == "/api/eval/latest" {
+        let run_h = q.lookup("run") ?? ""
+        let frame = std.sync.Shared.with_mutex(db) { st =>
+            if st.by_hash.lookup(run_h) is .Some(idx) {
+                st.runs[idx].eval_frame.clone()
+            } else {
+                Vec.new()
+            }
+        }
+        if frame.is_empty() {
+            return reply_bin(204, Vec.new())
+        }
+        return reply_bin(200, move frame)
+    }
+    if method == "GET" && path == "/api/checkpoints" {
+        let run_h = q.lookup("run") ?? ""
+        let res = std.sync.Shared.with_mutex(db) { st =>
+            let .Some(idx) = st.by_hash.lookup(run_h) else { return Option.None }
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"checkpoints\":[")
+            let cks = st.runs[idx].checkpoints
+            for i in 0..cks.len() {
+                if i > 0 { out.push_byte(44) }
+                out.push_str(cks[i].json)
+            }
+            out.push_str("]}")
+            Option.Some(std.bytes.Bytes.into_vec(move out))
+        }
+        if res is .Some(bytes) {
+            return reply_bytes(200, "application/json", "", move bytes)
+        }
+        return reply_err(404)
+    }
+    if method == "GET" && path == "/api/checkpoints/download" {
+        let run_h = q.lookup("run") ?? ""
+        let id_s = q.lookup("id") ?? ""
+        let ck_id = std.num.parse_u64(id_s) catch {
+            std.Malformed { .. } => return reply_err(400),
+            std.Overflow { .. } => return reply_err(400),
+        }
+        let ck_path = std.sync.Shared.with_mutex(db) { st =>
+            let .Some(idx) = st.by_hash.lookup(run_h) else { return "" }
+            let cks = st.runs[idx].checkpoints
+            if ck_id >= cks.len() { return "" }
+            cks[ck_id].path.clone()
+        }
+        if ck_path.is_empty() {
+            return reply_err(404)
+        }
+        let range = headers.lookup("range") ?? ""
+        return sandbox_file(cfg.checkpoint_dir, ck_path, range, false)
+    }
+    if method == "POST" && path == "/api/eval/start" {
+        let bin = json_str_field(body, "bin")
+        let run_h = json_str_field(body, "run")
+        if !is_allowed_bin(cfg.eval_allow, bin) {
+            return reply_err(403)
+        }
+        let ck_path = if json_u64_field(body, "ckpt_id") is .Some(cid) {
+            std.sync.Shared.with_mutex(db) { st =>
+                let .Some(idx) = st.by_hash.lookup(run_h) else { return "" }
+                let cks = st.runs[idx].checkpoints
+                if cid >= cks.len() { return "" }
+                cks[cid].path.clone()
+            }
+        } else {
+            json_str_field(body, "ckpt_path")
+        }
+        if ck_path.is_empty() {
+            return reply_err(400)
+        }
+        let base = std.sys.Fs.resolve(cfg.checkpoint_dir) catch { std.sys.IoError { .. } => return reply_err(403) }
+        let prefix = "${cfg.checkpoint_dir}/"
+        let rel = if ck_path.starts_with(prefix) { ck_path[prefix.len()..ck_path.len()].clone() } else { ck_path.clone() }
+        if !is_safe_rel_path(rel) { return reply_err(403) }
+        let full = std.sys.Fs.resolve("${cfg.checkpoint_dir}/$rel") catch { std.sys.IoError { .. } => return reply_err(404) }
+        if !is_contained_root(base, full) { return reply_err(403) }
+        let exe = std.sys.Fs.resolve(bin) catch { std.sys.IoError { .. } => return reply_err(404) }
+        let cmd = std.sys.command(exe)
+        std.sys.arg(mut cmd, "--base.telemetry=unix:${cfg.socket_path}")
+        std.sys.arg(mut cmd, "--load_model_path=$full")
+        let _ = try std.sys.Process.run_status(cmd)
+        return reply_json(200, "", "{\"ok\":true}")
+    }
+    reply_err(404)
+}
+
+pub fn send_reply(fd: std.os.Fd, r: Reply, is_head: bool) needs { std.sys.Net, std.sys.Fs } {
+    let hdr = std.bytes.Bytes.with_capacity(256)
+    hdr.push_str("HTTP/1.1 ")
+    hdr.push_u64(r.code.to_u64())
+    hdr.push_byte(32)
+    hdr.push_str(reason_phrase(r.code))
+    hdr.push_str("\r\nConnection: close\r\nCache-Control: no-cache\r\nContent-Type: ")
+    hdr.push_str(r.mime)
+    hdr.push_str("\r\nContent-Length: ")
+    hdr.push_u64(r.file_len)
+    hdr.push_str("\r\n")
+    hdr.push_str(r.extra)
+    hdr.push_str("\r\n")
+    if !is_head && r.file_path.is_empty() && !r.body.is_empty() {
+        hdr.push_bytes(r.body.view_of())
+        let _ = try std.sys.Net.send(fd, hdr.view_of())
+        return
+    }
+    let _ = try std.sys.Net.send(fd, hdr.view_of())
+    if is_head || r.file_path.is_empty() || r.file_len == 0 {
+        return
+    }
+    let f_res = try std.sys.Fs.open(r.file_path, .Read)
+    let .Ok(ffd) = f_res else { return }
+    let off = r.file_off
+    let rem = r.file_len
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    while rem > 0 {
+        chunk.clear()
+        let want = if rem < 65536 { rem } else { 65536 }
+        let n = std.sys.Fs.read_at(ffd, off, want, mut chunk) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        if (try std.sys.Net.send(fd, chunk.view_of())) is .Err(_) { break }
+        off += n
+        rem -= n
+    }
+    let _ = try std.sys.Fs.close(move ffd)
+}
+
+pub fn handle_http_conn(
+    move fd: std.os.Fd,
+    db: std.sync.Shared<std.sync.Mutex<Store>>,
+    cfg: Config,
+    is_loopback: bool,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: Option<u64> = .None
+    while hdr_end is .None {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 16384) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 {
+            let _ = try std.sys.Net.close(move fd)
+            return
+        }
+        if buf.len() > 131072 {
+            send_reply(fd, reply_err(413), false)
+            let _ = try std.sys.Net.close(move fd)
+            return
+        }
+        hdr_end = find_header_end(buf.view_of())
+    }
+    let .Some(hend) = hdr_end else {
+        let _ = try std.sys.Net.close(move fd)
+        return
+    }
+    let hdr_text = utf8_lossy(buf.view_of(), 0, hend)
+    let lines = hdr_text.lines()
+    if lines.is_empty() {
+        let _ = try std.sys.Net.close(move fd)
+        return
+    }
+    let req_parts = lines[0].trim().split(" ")
+    if req_parts.len() < 2 {
+        send_reply(fd, reply_err(400), false)
+        let _ = try std.sys.Net.close(move fd)
+        return
+    }
+    let method = req_parts[0]
+    let target = req_parts[1]
+    let headers: Map<str, str> = Map.new()
+    for i in 1..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        let col = ln.find(":") catch { NotFound => continue }
+        let k = ascii_lower(ln[0..col].trim())
+        let v = ln[col + 1..ln.len()].trim()
+        headers.insert(k, v)
+    }
+    if headers.contains("transfer-encoding") {
+        send_reply(fd, reply_err(400), false)
+        let _ = try std.sys.Net.close(move fd)
+        return
+    }
+    let cl_str = headers.lookup("content-length") ?? "0"
+    let cl = std.num.parse_u64(cl_str) catch {
+        std.Malformed { .. } => 4294967295,
+        std.Overflow { .. } => 4294967295,
+    }
+    if cl > 2097152 {
+        send_reply(fd, reply_err(413), false)
+        let _ = try std.sys.Net.close(move fd)
+        return
+    }
+    while buf.len() < hend + cl {
+        let want = (hend + cl) - buf.len()
+        let step = if want < 65536 { want } else { 65536 }
+        let got = std.sys.Net.recv_upto(fd, mut buf, step) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 {
+            send_reply(fd, reply_err(400), false)
+            let _ = try std.sys.Net.close(move fd)
+            return
+        }
+    }
+    let body_slice = buf.view_of()[hend..hend + cl]
+    let rep = dispatch(db, cfg, method, target, headers, body_slice, is_loopback)
+    send_reply(fd, rep, method == "HEAD")
+    let _ = try std.sys.Net.close(move fd)
+}
+
+test "url decode and query parse" {
+    assert url_decode("env%2Fscore+x") == "env/score x"
+    let q = parse_query("runs=a,b&metric=env%2Fscore&buckets=48")
+    assert (q.lookup("runs") ?? "") == "a,b"
+    assert (q.lookup("metric") ?? "") == "env/score"
+    assert (q.lookup("buckets") ?? "") == "48"
+}

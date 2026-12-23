@@ -1,0 +1,483 @@
+namespace blood_hub
+
+priv fn flag_present(args: Vec<str>, name: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_val(args: Vec<str>, name: str, fallback: str) -> str {
+    let n = args.len()
+    for i in 0..n {
+        if args[i] == name && i + 1 < n {
+            return args[i + 1].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(v) {
+        if !v.is_empty() {
+            return v
+        }
+    }
+    fallback.clone()
+}
+
+priv fn parse_kv_file(text: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("#") { continue }
+        let eq = ln.find("=") catch { NotFound => continue }
+        let k = url_decode(ln[0..eq].trim())
+        let v = ln[eq + 1..ln.len()].trim()
+        m.insert(k, v)
+    }
+    m
+}
+
+priv fn save_kv_file(path: str, m: Map<str, str>) needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let ks = m.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if k.is_empty() { continue }
+        let v = m.lookup(k) ?? "0"
+        out.push_str(url_encode(k))
+        out.push_byte(61)
+        out.push_str(v)
+        out.push_byte(10)
+    }
+    let tmp = "$path.new"
+    if (try std.sys.Fs.write(tmp, std.bytes.Bytes.into_vec(move out))) is .Ok(_) {
+        let _ = try std.sys.Fs.rename(tmp, path)
+    }
+}
+
+priv fn gen_token() -> str needs { std.sys.Random } {
+    let bs = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => Vec.new() }
+    if bs.len() < 16 {
+        return "00000000000000000000000000000000"
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    let digits = "0123456789abcdef"
+    for i in 0..16 {
+        let b = bs[i]
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn ensure_config(home: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Random } {
+    let dir = "$home/.config/puffertel"
+    let path = "$dir/config"
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    if !txt.is_empty() {
+        return parse_kv_file(txt)
+    }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let admin = gen_token()
+    let read = gen_token()
+    let base = "$home/.local/share/puffertel"
+    let text = "port=8420\ntoken=$admin\nread=$read\ndata=$base/data\npuf=$base/puf\ncheckpoints=$base/checkpoints\n"
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    parse_kv_file(text)
+}
+
+priv fn load_file_slice(path: str, off: u64, max_len: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return Vec.new() }
+    let buf = std.bytes.Bytes.with_capacity(max_len)
+    let _ = try std.sys.Fs.read_at(fd, off, max_len, mut buf)
+    let _ = try std.sys.Fs.close(move fd)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn run_cmd_stdout(bin: str, args: Vec<str>, limit: u64) -> Vec<u8> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.timeout(mut cmd, 30000000000) // 30s
+    let res = try std.sys.run_bytes(cmd, limit)
+    let .Ok(out) = res else { return Vec.new() }
+    if out.status is .Code { code: 0 } {
+        out.stdout
+    } else {
+        Vec.new()
+    }
+}
+
+priv fn post_puf_chunk(url: str, token: str, tmp: str, data: [u8]) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if data.is_empty() {
+        return 0
+    }
+    let v: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() { v.push(data[i]) }
+    if (try std.sys.Fs.write(tmp, v)) is .Err(_) {
+        return 0
+    }
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "25")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Authorization: Bearer $token")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Expect:")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/octet-stream")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@$tmp")
+    std.sys.arg(mut cmd, url)
+    std.sys.timeout(mut cmd, 30000000000)
+    let res = try std.sys.Process.run_status(cmd)
+    if res is .Ok(out) {
+        if out.status is .Code { code: 0 } {
+            return data.len()
+        }
+    }
+    std.sys.Stdio.eprintln("PufferTel upload failed, retaining offset")
+    0
+}
+
+priv fn agent_fetch(path: str, off: u64, ssh_opts: Vec<str>) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
+    if ssh_opts.is_empty() {
+        return load_file_slice(path, off, 1048576)
+    }
+    if !safe_remote_path(path) {
+        return Vec.new()
+    }
+    let args: Vec<str> = Vec.new()
+    for i in 0..ssh_opts.len() { args.push(ssh_opts[i].clone()) }
+    args.push("dd if=$path iflag=skip_bytes,count_bytes bs=65536 skip=$off count=1048576 status=none")
+    run_cmd_stdout("ssh", args, 1048576)
+}
+
+priv fn run_agent(
+    url: str,
+    token: str,
+    box_name: str,
+    dir: str,
+    ssh_opts: Vec<str>,
+    offsets_path: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let txt = std.sys.Fs.read_text(offsets_path) catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let pos = parse_kv_file(txt)
+    let tmp = "$offsets_path.part"
+    while true {
+        let listing_bytes = if ssh_opts.is_empty() {
+            run_cmd_stdout("/usr/bin/find", [dir.clone(), "-type", "f", "-name", "*.puf", "-printf", "%s\t%p\n"], 4194304)
+        } else {
+            let args: Vec<str> = Vec.new()
+            for i in 0..ssh_opts.len() { args.push(ssh_opts[i].clone()) }
+            args.push("find $dir -type f -name '*.puf' -printf '%s\\t%p\\n'")
+            run_cmd_stdout("ssh", args, 4194304)
+        }
+        let listing = utf8_lossy(listing_bytes.view_of(), 0, listing_bytes.len())
+        let lines = listing.lines()
+        let changed = false
+        for i in 0..lines.len() {
+            let ln = lines[i].trim()
+            if ln.is_empty() { continue }
+            let tab = ln.find("\t") catch { NotFound => continue }
+            let sz_s = ln[0..tab].trim()
+            let fpath = ln[tab + 1..ln.len()].trim()
+            if fpath.is_empty() { continue }
+            let size = std.num.parse_u64(sz_s) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            let off_s = pos.lookup(fpath) ?? "0"
+            let off = std.num.parse_u64(off_s) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            if size == off {
+                continue
+            }
+            let target_url = "$url/ingest/puf1?box=${url_encode(box_name)}&stream=${url_encode(fpath)}"
+            let new_off = if size < off {
+                let b = agent_fetch(fpath, 0, ssh_opts)
+                let u = Store.scan_valid_bytes(b.view_of())
+                if u > 0 { post_puf_chunk(target_url, token, tmp, b.view_of()[0..u]) } else { 0 }
+            } else {
+                let b = agent_fetch(fpath, off, ssh_opts)
+                let u = Store.scan_valid_bytes(b.view_of())
+                if u == 0 && off > 0 && !b.is_empty() {
+                    // Restarted file with same run_id grew past old offset; retry from 0.
+                    let b0 = agent_fetch(fpath, 0, ssh_opts)
+                    let u0 = Store.scan_valid_bytes(b0.view_of())
+                    if u0 > 0 { post_puf_chunk(target_url, token, tmp, b0.view_of()[0..u0]) } else { 0 }
+                } else if u > 0 {
+                    let sent = post_puf_chunk(target_url, token, tmp, b.view_of()[0..u])
+                    off + sent
+                } else {
+                    off
+                }
+            }
+            if new_off != off {
+                pos.insert(fpath.clone(), "$new_off")
+                changed = true
+            }
+        }
+        if changed {
+            save_kv_file(offsets_path, pos)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 2000000000 })
+    }
+}
+
+priv fn offline_scanner(
+    dir: str,
+    db: std.sync.Shared<std.sync.Mutex<Store>>,
+    cfg: Config,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if dir.is_empty() {
+        return
+    }
+    let off_path = "${cfg.journal_path}.offsets"
+    let txt = std.sys.Fs.read_text(off_path) catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let pos = parse_kv_file(txt)
+    while true {
+        let out = run_cmd_stdout("/usr/bin/find", [dir.clone(), "-type", "f", "-name", "*.puf"], 4194304)
+        let lines = utf8_lossy(out.view_of(), 0, out.len()).lines()
+        let changed = false
+        for i in 0..lines.len() {
+            let fpath = lines[i].trim()
+            if fpath.is_empty() { continue }
+            let off_s = pos.lookup(fpath) ?? "0"
+            let off = std.num.parse_u64(off_s) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            let data = load_file_slice(fpath, off, 1048576)
+            if !data.is_empty() {
+                let n = push_frames(db, cfg, fpath, data.view_of(), true)
+                if n > 0 {
+                    pos.insert(fpath.clone(), "${off + n}")
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            save_kv_file(off_path, pos)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1500000000 })
+    }
+}
+
+priv fn unix_listener_loop(
+    sock_path: str,
+    db: std.sync.Shared<std.sync.Mutex<Store>>,
+    cfg: Config,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    if sock_path.is_empty() {
+        return
+    }
+    let _ = try std.sys.Fs.remove(sock_path)
+    let l_res = try std.os.unix_listen(sock_path, 128)
+    let .Ok(listener) = l_res else { return }
+    let ch = std.sync.Channel.new<std.os.Fd>(64)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for wid in 0..4 {
+            let t = fork {
+                let db_w = db.share()
+                let cfg_w = cfg.clone()
+                let n: u64 = 0
+                while true {
+                    let item = try ch.recv()
+                    let .Ok(cfd) = item else { break }
+                    n += 1
+                    let src = "unix-${wid * 100000 + n}"
+                    let buf = std.bytes.Bytes.with_capacity(65536)
+                    loop {
+                        let got = std.sys.Net.recv_upto(cfd, mut buf, 524304) catch { std.sys.IoError { .. } => 0 }
+                        if got == 0 { break }
+                        let used = push_frames(db_w, cfg_w, src, buf.view_of(), true)
+                        if used > 0 {
+                            buf.consume(used)
+                        }
+                    }
+                    let _ = try std.sys.Net.close(move cfd)
+                }
+                std.sync.Shared.release_mutex(move db_w)
+            }
+            tasks.push_linear(move t)
+        }
+        while true {
+            let acc = try std.os.unix_accept(listener)
+            let .Ok(cfd) = acc else {
+                std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+                continue
+            }
+            match ch.send(move cfd) {
+                .Ok(_) => (),
+                .Err(.Closed { item }) => {
+                    let _ = try std.sys.Net.close(move item)
+                    break
+                },
+                .Err(.Full { item }) => {
+                    let _ = try std.sys.Net.close(move item)
+                },
+            }
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.close_drain(move ch) { move fd =>
+        let _ = try std.sys.Net.close(move fd)
+    }
+    let _ = try std.sys.Net.close(move listener)
+}
+
+pub fn run_server(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+    if flag_present(args, "--help") || flag_present(args, "-h") {
+        let _ = try std.sys.Stdio.write_out("puffer_tel_server [--host IP] [--port N] [--data-dir DIR] [--socket PATH]\n  [--puf-dir DIR] [--checkpoint-dir DIR] [--ui-dir DIR] [--eval-allow LIST]\n  [--admin-token TOK] [--read-token TOK] [--require-auth] [--local-no-auth]\n  [--share] [--r2-cmd BIN] [--agent URL --box NAME --puf-dir DIR]\n")
+        return 0
+    }
+    let home = env_or("HOME", ".")
+    let settings = ensure_config(home)
+    if flag_present(args, "--init") {
+        return 0
+    }
+
+    let agent_url = opt_val(args, "--agent", "")
+    if !agent_url.is_empty() {
+        let box_name = opt_val(args, "--box", "agent")
+        let puf_dir = opt_val(args, "--puf-dir", settings.lookup("puf") ?? "")
+        let ssh_host = opt_val(args, "--ssh", "")
+        let ssh_port = opt_val(args, "--ssh-port", "22")
+        let ssh_key = opt_val(args, "--ssh-key", "")
+        if !safe_key(box_name) || (!ssh_host.is_empty() && (!puf_dir.starts_with("/") || !safe_remote_path(puf_dir))) {
+            std.sys.Stdio.eprintln("Invalid box or remote path")
+            return 1
+        }
+        let data_dir = opt_val(args, "--data-dir", settings.lookup("data") ?? "./data")
+        let off_dir = "$data_dir/ssh_offsets"
+        let _ = try std.sys.Fs.make_dir_all(off_dir)
+        let tok = env_or("PUF_ADMIN_TOKEN", opt_val(args, "--admin-token", settings.lookup("token") ?? ""))
+        let ssh_opts: Vec<str> = Vec.new()
+        if !ssh_host.is_empty() {
+            ssh_opts.push("-oBatchMode=yes")
+            ssh_opts.push("-oConnectTimeout=10")
+            if !ssh_key.is_empty() {
+                ssh_opts.push("-i")
+                ssh_opts.push(ssh_key)
+            }
+            ssh_opts.push("-p")
+            ssh_opts.push(ssh_port)
+            ssh_opts.push(ssh_host)
+        }
+        run_agent(agent_url, tok, box_name, puf_dir, ssh_opts, "$off_dir/$box_name")
+        return 0
+    }
+
+    let host = opt_val(args, "--host", "127.0.0.1")
+    let port_s = opt_val(args, "--port", settings.lookup("port") ?? "8420")
+    let port = (std.num.parse_u64(port_s) catch { std.Malformed { .. } => 8420, std.Overflow { .. } => 8420 }).to_u16()
+    let data_dir = opt_val(args, "--data-dir", settings.lookup("data") ?? "./data")
+    let _ = try std.sys.Fs.make_dir_all(data_dir)
+    let eval_s = opt_val(args, "--eval-allow", "")
+    let eval_allow = if eval_s.is_empty() { Vec.new() } else { eval_s.split(",") }
+    let cfg = Config {
+        host: host.clone(),
+        port: port,
+        data_dir: data_dir.clone(),
+        journal_path: "$data_dir/frames.log",
+        puf_dir: opt_val(args, "--puf-dir", ""),
+        socket_path: opt_val(args, "--socket", "/tmp/puffer_tel.sock"),
+        checkpoint_dir: opt_val(args, "--checkpoint-dir", settings.lookup("checkpoints") ?? ""),
+        ui_dir: opt_val(args, "--ui-dir", "./ui"),
+        eval_allow: eval_allow,
+        admin_token: env_or("PUF_ADMIN_TOKEN", opt_val(args, "--admin-token", settings.lookup("token") ?? "")),
+        read_token: env_or("PUF_READ_TOKEN", opt_val(args, "--read-token", settings.lookup("read") ?? "")),
+        local_no_auth: flag_present(args, "--local-no-auth"),
+        require_auth: flag_present(args, "--require-auth"),
+        share: flag_present(args, "--share"),
+        r2_cmd: env_or("PUF_R2_CMD", opt_val(args, "--r2-cmd", "")),
+        home: home,
+    }
+
+    let st = Store.new()
+    st.reload_journal(cfg.journal_path)
+    let ip = std.sys.Ipv4Addr.parse(cfg.host) catch { std.Malformed { .. } => std.sys.Ipv4Addr.LOCALHOST }
+    let addr = std.sys.SocketAddr.V4 { ip: ip, port: cfg.port }
+    let l_res = try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128 })
+    let .Ok(listener) = l_res else {
+        std.sys.Stdio.eprintln("Failed to listen on ${cfg.host}:${cfg.port}")
+        return 1
+    }
+    std.sys.Process.ignore_sigpipe()
+    let _ = try std.sys.Stdio.write_out("PufferTel http://${cfg.host}:${cfg.port}\n")
+    let is_loop = cfg.host == "127.0.0.1"
+    let db = std.sync.Shared.new_mutex(move st)
+    let http_ch = std.sync.Channel.new<std.os.Fd>(256)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let tu = fork {
+            let db_u = db.share()
+            let cfg_u = cfg.clone()
+            unix_listener_loop(cfg_u.socket_path, db_u, cfg_u)
+            std.sync.Shared.release_mutex(move db_u)
+        }
+        tasks.push_linear(move tu)
+        let tf = fork {
+            let db_f = db.share()
+            let cfg_f = cfg.clone()
+            offline_scanner(cfg_f.puf_dir, db_f, cfg_f)
+            std.sync.Shared.release_mutex(move db_f)
+        }
+        tasks.push_linear(move tf)
+        for _ in 0..16 {
+            let tw = fork {
+                let db_w = db.share()
+                let cfg_w = cfg.clone()
+                while true {
+                    let item = try http_ch.recv()
+                    let .Ok(cfd) = item else { break }
+                    handle_http_conn(move cfd, db_w, cfg_w, is_loop)
+                }
+                std.sync.Shared.release_mutex(move db_w)
+            }
+            tasks.push_linear(move tw)
+        }
+        while true {
+            let acc = try std.sys.Net.accept(listener)
+            let .Ok(cfd) = acc else {
+                std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+                continue
+            }
+            match http_ch.send(move cfd) {
+                .Ok(_) => (),
+                .Err(.Closed { item }) => {
+                    let _ = try std.sys.Net.close(move item)
+                    break
+                },
+                .Err(.Full { item }) => {
+                    let _ = try std.sys.Net.close(move item)
+                },
+            }
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.close_drain(move http_ch) { move fd =>
+        let _ = try std.sys.Net.close(move fd)
+    }
+    let _ = try std.sys.Net.close(move listener)
+    std.sync.Shared.release_mutex(move db)
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let args = std.os.args()
+        run_server(args)
+    }
+}

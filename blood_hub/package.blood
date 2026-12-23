@@ -1,0 +1,6 @@
+Package {
+    name: "blood_hub"
+    version: "0.1.0"
+    entry: "blood_hub.main"
+    ffi: .Some { value: Ffi { symbols: [] } }
+}

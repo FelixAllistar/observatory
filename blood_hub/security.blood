@@ -1,0 +1,146 @@
+namespace blood_hub
+
+@derive(std.Eq, Copy)
+pub enum Role {
+    None,
+    Read,
+    Admin,
+}
+
+@derive(std.Eq, Copy)
+pub enum Action {
+    Read,
+    Admin,
+}
+
+/// Constant-time equality over UTF-8 byte sequences (avoids early-exit timing leaks).
+pub fn ct_eq(a: str, b: str) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    let n = if la < lb { la } else { lb }
+    let diff: u64 = la ^ lb
+    for i in 0..n {
+        diff = diff | (a.byte(i) ^ b.byte(i)).to_u64()
+    }
+    diff == 0
+}
+
+pub fn classify_role(read_tok: str, admin_tok: str, given: str) -> Role {
+    if given.is_empty() {
+        return .None
+    }
+    if !admin_tok.is_empty() && ct_eq(admin_tok, given) {
+        return .Admin
+    }
+    if !read_tok.is_empty() && ct_eq(read_tok, given) {
+        return .Read
+    }
+    .None
+}
+
+pub fn authorize(role: Role, act: Action) -> bool {
+    match role {
+        .Admin => true,
+        .Read => act == .Read,
+        .None => false,
+    }
+}
+
+pub fn local_admin(is_loopback: bool, enabled: bool, has_proxy_hdr: bool, require_auth: bool) -> bool {
+    is_loopback && enabled && !has_proxy_hdr && !require_auth
+}
+
+pub fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_safe_rel_path(rel: str) -> bool {
+    if rel.is_empty() || has_nul(rel) || rel.starts_with("/") {
+        return false
+    }
+    let parts = rel.split("/")
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p == ".." || p == "." || p.is_empty() {
+            return false
+        }
+        for j in 0..p.len() {
+            if p.byte(j) == 92 { // '\\'
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn is_contained_root(base: str, path: str) -> bool {
+    if base.is_empty() || path.is_empty() || has_nul(base) || has_nul(path) {
+        return false
+    }
+    if path == base {
+        return true
+    }
+    let prefix = if base.ends_with("/") { base.clone() } else { "$base/" }
+    path.starts_with(prefix)
+}
+
+pub fn is_allowed_bin(allow_list: Vec<str>, bin: str) -> bool {
+    if bin.is_empty() || has_nul(bin) {
+        return false
+    }
+    for i in 0..allow_list.len() {
+        let entry = allow_list[i].trim()
+        if !entry.is_empty() && entry == bin {
+            return true
+        }
+    }
+    false
+}
+
+pub fn safe_remote_path(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) // 0-9
+            || (b >= 65 && b <= 90)   // A-Z
+            || (b >= 97 && b <= 122)  // a-z
+            || b == 47 || b == 46 || b == 95 || b == 45 // / . _ -
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn safe_key(s: str) -> bool {
+    !s.is_empty() && is_safe_rel_path(s) && !s.contains("/")
+}
+
+test "security auth and path rules" {
+    assert ct_eq("secret123", "secret123")
+    assert !ct_eq("secret123", "secret124")
+    assert !ct_eq("secret", "secret1")
+    assert classify_role("r", "a", "a") == .Admin
+    assert classify_role("r", "a", "r") == .Read
+    assert classify_role("r", "a", "x") == .None
+    assert authorize(.Admin, .Admin)
+    assert authorize(.Read, .Read)
+    assert !authorize(.Read, .Admin)
+    assert local_admin(true, true, false, false)
+    assert !local_admin(true, true, true, false)
+    assert !local_admin(true, true, false, true)
+    assert is_safe_rel_path("a/b/c.bin")
+    assert !is_safe_rel_path("../etc/passwd")
+    assert !is_safe_rel_path("/abs/path")
+    assert is_contained_root("/tmp/root", "/tmp/root/a/b.bin")
+    assert !is_contained_root("/tmp/root", "/tmp/root2/a.bin")
+    assert safe_remote_path("/workspace/craftax_v4/logs/puf")
+    assert !safe_remote_path("/workspace;rm -rf /")
+}
