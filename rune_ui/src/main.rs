@@ -8,6 +8,7 @@ mod chrome;
 mod eval;
 mod hub;
 mod ocean;
+mod overview;
 mod plots;
 mod prefs;
 mod runs;
@@ -41,7 +42,7 @@ const PALETTE: [u32; 8] = [
 ];
 const TABS: [&str; 5] = [
     "Overview",
-    "Curves",
+    "Inspect",
     "Constellation",
     "Live Eval",
     "Checkpoints & Config",
@@ -227,6 +228,13 @@ fn live_spinner(size: f32) -> El {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NavSpot {
+    tab: usize,
+    focus: String,
+    focused_sweep: Option<String>,
+}
+
 struct State {
     handle: AppHandle<State>,
     host: String,
@@ -244,6 +252,17 @@ struct State {
     expanded_sweeps: BTreeSet<String>,
     focused_sweep: Option<String>,
     sweep_sort: usize,
+    baseline: Option<String>,
+    curves_grid: bool,
+    sync_hover_x: Option<f32>,
+    dag_env: String,
+    dag_zoom: f32,
+    dag_pan: [f32; 2],
+    dag_drag_start: Option<[f32; 2]>,
+    cfg_search: TextEdit,
+    cfg_diffs_only: bool,
+    history: Vec<NavSpot>,
+    hist_idx: usize,
     colors: std::collections::BTreeMap<String, u32>,
     tab: usize,
     search: TextEdit,
@@ -321,6 +340,21 @@ impl State {
             expanded_sweeps: Default::default(),
             focused_sweep: None,
             sweep_sort: 0,
+            baseline: saved.baseline,
+            curves_grid: saved.curves_grid.unwrap_or(false),
+            sync_hover_x: None,
+            dag_env: String::new(),
+            dag_zoom: 1.0,
+            dag_pan: [0., 0.],
+            dag_drag_start: None,
+            cfg_search: TextEdit::new(""),
+            cfg_diffs_only: true,
+            history: vec![NavSpot {
+                tab,
+                focus: String::new(),
+                focused_sweep: None,
+            }],
+            hist_idx: 0,
             colors: Default::default(),
             search: TextEdit::new(""),
             selection: Selection {
@@ -372,6 +406,67 @@ impl State {
             token: self.token.expose_secret(|v| v.trim().into()),
         }
     }
+    fn grid_metrics(&self) -> Vec<String> {
+        let env_k = focused_env(self);
+        let mut out: Vec<String> = Vec::new();
+        let avail: BTreeSet<&str> = self
+            .data
+            .runs
+            .iter()
+            .find(|r| id(r) == self.data.focus)
+            .map(|r| metrics(r).collect())
+            .unwrap_or_default();
+        if let Some(ew) = self.wall.by_env.get(env_k) {
+            for k in &ew.pins {
+                if (avail.is_empty() || avail.contains(k.as_str())) && !out.contains(k) {
+                    out.push(k.clone());
+                }
+            }
+        }
+        let defaults: &[&str] = match env_k {
+            "craftax" => &[
+                "env/score",
+                "env/episode_return",
+                "env/achievement_rate",
+                "env/floor_5_troll_mines",
+                "loss/entropy",
+                "SPS",
+            ],
+            "nethack" => &[
+                "env/score",
+                "env/max_depth",
+                "env/episode_length",
+                "loss/policy",
+                "loss/entropy",
+                "SPS",
+            ],
+            _ => &[
+                "env/score",
+                "env/episode_return",
+                "env/episode_length",
+                "loss/policy",
+                "loss/entropy",
+                "SPS",
+            ],
+        };
+        for &d in defaults {
+            if out.len() >= 6 {
+                break;
+            }
+            if (avail.is_empty() || avail.contains(d)) && !out.iter().any(|k| k == d) {
+                out.push(d.to_owned());
+            }
+        }
+        for k in &self.index.metrics {
+            if out.len() >= 6 {
+                break;
+            }
+            if !out.contains(k) {
+                out.push(k.clone());
+            }
+        }
+        out
+    }
     fn query(&self, poll: bool) -> impl Future<Output = Result<Option<Data>>> + use<> {
         let (hub, tab, x, m, a, f) = (
             self.hub(),
@@ -381,10 +476,15 @@ impl State {
             self.axes.clone(),
             self.data.focus.clone(),
         );
+        let grid = if self.tab == 1 && self.curves_grid {
+            self.grid_metrics()
+        } else {
+            Vec::new()
+        };
         let selection = self.selection.clone();
         let previous =
             (poll && tab < 3 && self.error.is_empty()).then(|| self.data.snapshot.clone());
-        async move { hub.load(tab, x, m, a, f, selection, previous).await }
+        async move { hub.load(tab, x, m, a, f, grid, selection, previous).await }
     }
     fn accept(&mut self, result: Result<Option<Data>>) -> bool {
         self.busy = false;
@@ -610,6 +710,72 @@ impl State {
             });
         });
     }
+    fn push_history(&mut self) {
+        let spot = NavSpot {
+            tab: self.tab,
+            focus: self.data.focus.clone(),
+            focused_sweep: self.focused_sweep.clone(),
+        };
+        if self.history.get(self.hist_idx) == Some(&spot) {
+            return;
+        }
+        self.history.truncate(self.hist_idx + 1);
+        self.history.push(spot);
+        if self.history.len() > 64 {
+            self.history.remove(0);
+        }
+        self.hist_idx = self.history.len() - 1;
+    }
+    fn apply_nav_spot(&mut self, spot: NavSpot) {
+        self.tab = spot.tab;
+        self.focused_sweep = spot.focused_sweep;
+        self.hover = None;
+        self.sync_hover_x = None;
+        self.menu = None;
+        self.ctx_menu = None;
+        if !spot.focus.is_empty() && self.data.focus != spot.focus {
+            self.data.focus = spot.focus.clone();
+            if self.tab == 1 {
+                self.fetch_run_wall(&spot.focus);
+            }
+        }
+        self.refresh();
+    }
+    fn go_back(&mut self) -> bool {
+        if self.hist_idx == 0 {
+            return false;
+        }
+        self.hist_idx -= 1;
+        let spot = self.history[self.hist_idx].clone();
+        self.apply_nav_spot(spot);
+        true
+    }
+    fn go_forward(&mut self) -> bool {
+        if self.hist_idx + 1 >= self.history.len() {
+            return false;
+        }
+        self.hist_idx += 1;
+        let spot = self.history[self.hist_idx].clone();
+        self.apply_nav_spot(spot);
+        true
+    }
+    fn navigate(&mut self, tab: usize, focus: Option<String>, sweep: Option<String>) {
+        self.tab = tab;
+        self.hover = None;
+        self.sync_hover_x = None;
+        self.menu = None;
+        self.ctx_menu = None;
+        if let Some(f) = focus {
+            self.data.focus = f;
+        }
+        if tab != 1 {
+            self.focused_sweep = None;
+        } else if sweep.is_some() {
+            self.focused_sweep = sweep;
+        }
+        self.push_history();
+        self.refresh();
+    }
     fn focus(&mut self, hash: &str) {
         self.focused_sweep = None;
         self.data.focus = hash.into();
@@ -617,17 +783,98 @@ impl State {
         self.eval.reset();
         self.data.frame.clear();
         self.data.checkpoints.clear();
-        if self.tab == 0 {
+        self.push_history();
+        if self.tab == 1 {
             self.fetch_run_wall(hash);
         } else if self.tab >= 3 {
             self.refresh();
         }
     }
-    fn focus_sweep(&mut self, sweep_key: &str) {
+    /// Standard OS single-click: select ONLY this run (clean chart) and inspect it.
+    fn select_single_run(&mut self, hash: &str, go_inspect: bool) {
+        self.focused_sweep = None;
+        self.data.focus = hash.to_owned();
+        self.selection.excluded.clear();
+        for r in &self.data.runs {
+            let h = id(r);
+            if h != hash && self.baseline.as_deref() != Some(h) {
+                self.selection.excluded.insert(h.to_owned());
+            }
+        }
+        self.notice.clear();
+        self.eval.reset();
+        self.data.frame.clear();
+        self.data.checkpoints.clear();
+        if go_inspect && self.tab == 0 {
+            self.tab = 1;
+        }
+        self.index = cache::RunIndex::build(self);
+        self.push_history();
+        if self.tab == 1 {
+            self.fetch_run_wall(hash);
+            self.refresh();
+        } else if self.tab >= 2 {
+            self.refresh();
+        }
+    }
+    /// Ctrl+Click: toggle a run in/out of the active multi-run comparison set.
+    fn toggle_compare_run(&mut self, hash: &str) {
+        if !self.selection.excluded.remove(hash) {
+            // Keep at least one run selected
+            if self.index.selected.len() > 1 {
+                self.selection.excluded.insert(hash.to_owned());
+            }
+        } else {
+            self.data.focus = hash.to_owned();
+            if self.tab == 1 {
+                self.fetch_run_wall(hash);
+            }
+        }
+        self.selection_changed();
+    }
+    /// Single-click a sweep: auto-expand its trials, select its trials, and open Sweep Inspector.
+    fn open_sweep(&mut self, sweep_key: &str) {
+        self.expanded_sweeps.insert(sweep_key.to_owned());
         self.focused_sweep = Some(sweep_key.to_owned());
         self.hover = None;
+        self.sync_hover_x = None;
         self.curve_zoom = Default::default();
-        self.tab = 0;
+        if self.tab == 0 {
+            self.tab = 1;
+        }
+        if let Some(sw) = self.index.sweep_map.get(sweep_key) {
+            let trial_hashes: BTreeSet<String> = sw
+                .runs
+                .iter()
+                .map(|&i| id(&self.data.runs[i]).to_owned())
+                .collect();
+            self.selection.excluded.clear();
+            for r in &self.data.runs {
+                let h = id(r);
+                if !trial_hashes.contains(h) && self.baseline.as_deref() != Some(h) {
+                    self.selection.excluded.insert(h.to_owned());
+                }
+            }
+            if let Some(&best_i) = sw.runs.first() {
+                self.data.focus = id(&self.data.runs[best_i]).to_owned();
+            }
+        }
+        self.index = cache::RunIndex::build(self);
+        self.push_history();
+        self.refresh();
+    }
+    fn focus_sweep(&mut self, sweep_key: &str) {
+        self.open_sweep(sweep_key);
+    }
+    fn toggle_baseline(&mut self, hash: &str) {
+        if self.baseline.as_deref() == Some(hash) {
+            self.baseline = None;
+        } else {
+            self.baseline = Some(hash.to_owned());
+            self.selection.excluded.remove(hash);
+        }
+        self.save_prefs();
+        self.selection_changed();
     }
     fn hide_sweep(&mut self, sweep_key: &str) {
         let hashes: Vec<String> = self
@@ -839,107 +1086,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         let selected = &s.index.selected;
         let all = &s.data.runs;
-        let (drops, active, hidden) = (s.index.drops, s.index.active, s.index.hidden);
-        let hidden_tag = if hidden > 0 {
-            format!(" ({hidden} hidden)")
-        } else {
-            String::new()
-        };
-        let box_word = if s.data.boxes == 1 { "box" } else { "boxes" };
-        let stats = format!(
-            "{} runs{hidden_tag} · {active} active · {} selected · {drops} drops ·",
-            all.len(),
-            selected.len()
-        );
-        let boxes_label = format!("{} {box_word}", s.data.boxes);
-        let boxes_w = boxes_label.len() as f32 * 7.4 + 14.;
-        let boxes_x = 17. + stats.len() as f32 * 7.2 + 6.;
-        let starting = !s.error.is_empty() && hub::hub_starting();
-        let status_txt = if !s.live {
-            "Paused"
-        } else if s.error.is_empty() {
-            "Live"
-        } else if starting {
-            "Starting hub…"
-        } else {
-            "Offline"
-        };
-        let status_w = status_txt.len() as f32 * 7.2 + 24.;
-        let status_x = boxes_x + boxes_w + 10.;
-        let status_dot = if starting {
-            live_spinner(10.).absolute(status_w - 15., 6.)
-        } else {
-            rect(
-                7.,
-                7.,
-                if status_txt == "Live" { 0x6cc7a5 } else { MUTED },
-                4.,
-            )
-            .absolute(status_w - 13., 8.)
-        };
-        let (mw, mh) = (width - 220., height - 76.);
-        root = root
-            .child(rect(width, 32., PANEL, 0.).absolute(0., 44.))
-            .child(
-                mono(stats, 12., MUTED)
-                    .help("drops = telemetry frames dropped due to backpressure (0 = lossless)".to_owned())
-                    .absolute(17., 51.),
-            )
-            .child(
-                el().size(boxes_w, 22.)
-                    .radius(3.)
-                    .hover_fill(c(RAISED))
-                    .child(mono(boxes_label, 12., ICE).absolute(6., 3.))
-                    .help("Click to view, add, or remove remote SSH boxes".to_owned())
-                    .on_press(|s: &mut State| {
-                        s.boxes_open = !s.boxes_open;
-                        s.box_msg.clear();
-                        if s.boxes_open {
-                            s.refresh();
-                        }
-                    })
-                    .absolute(boxes_x, 48.),
-            )
-            .child(mono("·", 12., MUTED).absolute(boxes_x + boxes_w + 2., 51.))
-            .child(
-                el().size(status_w, 22.)
-                    .radius(3.)
-                    .hover_fill(c(RAISED))
-                    .child(
-                        mono(
-                            status_txt,
-                            12.,
-                            if status_txt == "Live" || starting {
-                                MINT
-                            } else {
-                                MUTED
-                            },
-                        )
-                        .absolute(6., 3.),
-                    )
-                    .child(status_dot)
-                    .help(format!("Hub {} — click to pause/resume live polling", s.host))
-                    .on_press(|s: &mut State| {
-                        s.live = !s.live;
-                        if s.live {
-                            s.refresh()
-                        }
-                    })
-                    .absolute(status_x, 48.),
-            )
-            .child(label(short(&s.error, 70), 12., GOLD).absolute(status_x + status_w + 14., 51.))
-            .child(rule(width, 1.).absolute(0., 75.))
-            .child(runs::sidebar(&mut layer, s, mh).absolute(0., 76.));
+        let (mw, mh) = (width - 220., height - 44.);
+        root = root.child(runs::sidebar(&mut layer, s, mh).absolute(0., 44.));
         let main = match s.tab {
-            0 if s.focused_sweep.is_some() => sweeps::leaderboard(
+            0 => overview::home(s, mw, mh),
+            1 if s.focused_sweep.is_some() => sweeps::leaderboard(
                 s,
                 s.focused_sweep.as_deref().unwrap_or_default(),
                 &mut layer,
                 mw,
                 mh,
             ),
-            0 => viewspec::render_overview(s, selected, &mut layer, mw, mh),
-            1 => plots::curves(s, selected, &mut layer, mw, mh),
+            1 => viewspec::render_inspect(s, selected, &mut layer, mw, mh),
             2 => plots::chart(s, selected, &mut layer, mw, mh),
             3 => eval::evaluation(s, &mut layer, mw, mh),
             _ => tables::checkpoints(
@@ -949,13 +1107,32 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 mh,
             ),
         };
-        root = root.child(main.absolute(220., 76.));
+        root = root.child(main.absolute(220., 44.));
     }
     let mut frame = el()
         .w_full()
         .h_full()
         .fill(c(BG))
         .center()
+        .on_button(|s: &mut State, btn, tx| match btn {
+            rune::PointerButton::Back => {
+                if s.go_back() {
+                    tx.instant();
+                    true
+                } else {
+                    false
+                }
+            }
+            rune::PointerButton::Forward => {
+                if s.go_forward() {
+                    tx.instant();
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        })
         .child(root.scale(scale));
     #[cfg(not(target_arch = "wasm32"))]
     if !cx.is_maximized() {

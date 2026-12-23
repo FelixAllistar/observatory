@@ -24,6 +24,8 @@ pub struct Prefs {
     pub bands: Option<bool>,
     pub metric: Option<String>,
     pub x: Option<String>,
+    pub baseline: Option<String>,
+    pub curves_grid: Option<bool>,
     pub metric_order: Vec<String>,
 }
 
@@ -107,6 +109,8 @@ pub fn load() -> Prefs {
         bands: v["bands"].as_bool(),
         metric: v["metric"].as_str().map(String::from),
         x: v["x"].as_str().map(String::from),
+        baseline: v["baseline"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        curves_grid: v["curves_grid"].as_bool(),
         metric_order: v["metric_order"]
             .as_array()
             .into_iter()
@@ -151,6 +155,8 @@ pub fn save(s: &super::State) {
         "bands": s.bands,
         "metric": s.metric,
         "x": s.x,
+        "baseline": s.baseline.as_deref().unwrap_or(""),
+        "curves_grid": s.curves_grid,
     });
     let tmp = p.with_extension("json.tmp");
     if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {

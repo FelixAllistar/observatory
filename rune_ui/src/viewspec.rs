@@ -13,35 +13,19 @@ pub fn default_spec(env: &str) -> Value {
                     { "type": "vitals", "height": 40.0 },
                     { "type": "hero_chart", "weight": 0.44 },
                     {
-                        "type": "row",
-                        "height": 96.0,
-                        "children": [
-                            {
-                                "type": "metric_group",
-                                "title": "Progression",
-                                "cols": 3,
-                                "metrics": [
-                                    { "key": "env/score", "label": "score" },
-                                    { "key": "env/achievement_rate", "label": "ach" },
-                                    { "key": "env/episode_length", "label": "ep_len" },
-                                    { "key": "env/floor_5_troll_mines", "label": "F5" },
-                                    { "key": "env/floor_6_fire_realm", "label": "F6" },
-                                    { "key": "env/floor_7_ice_realm", "label": "F7" }
-                                ]
-                            },
-                            {
-                                "type": "metric_group",
-                                "title": "Losses & Perf",
-                                "cols": 3,
-                                "metrics": [
-                                    { "key": "loss/policy", "label": "policy" },
-                                    { "key": "loss/value", "label": "value" },
-                                    { "key": "loss/entropy", "label": "ent" },
-                                    { "key": "perf/rollout", "label": "roll", "unit": "s" },
-                                    { "key": "perf/train", "label": "train", "unit": "s" },
-                                    { "key": "SPS", "label": "SPS" }
-                                ]
-                            }
+                        "type": "metric_group",
+                        "title": "Key Metrics",
+                        "height": 48.0,
+                        "cols": 8,
+                        "metrics": [
+                            { "key": "env/achievement_rate", "label": "ach" },
+                            { "key": "env/episode_length", "label": "ep_len" },
+                            { "key": "env/floor_5_troll_mines", "label": "F5" },
+                            { "key": "env/floor_6_fire_realm", "label": "F6" },
+                            { "key": "loss/policy", "label": "policy" },
+                            { "key": "loss/value", "label": "value" },
+                            { "key": "loss/entropy", "label": "entropy" },
+                            { "key": "perf/rollout", "label": "rollout", "unit": "s" }
                         ]
                     },
                     { "type": "metric_wall", "weight": 0.56 }
@@ -58,35 +42,19 @@ pub fn default_spec(env: &str) -> Value {
                     { "type": "vitals", "height": 40.0 },
                     { "type": "hero_chart", "weight": 0.44 },
                     {
-                        "type": "row",
-                        "height": 96.0,
-                        "children": [
-                            {
-                                "type": "metric_group",
-                                "title": "Dungeon",
-                                "cols": 3,
-                                "metrics": [
-                                    { "key": "env/score", "label": "score" },
-                                    { "key": "env/max_depth", "label": "depth" },
-                                    { "key": "env/episode_length", "label": "turns" },
-                                    { "key": "env/episode_return", "label": "ret" },
-                                    { "key": "env/buys", "label": "buys" },
-                                    { "key": "SPS", "label": "SPS" }
-                                ]
-                            },
-                            {
-                                "type": "metric_group",
-                                "title": "Losses & Perf",
-                                "cols": 3,
-                                "metrics": [
-                                    { "key": "loss/policy", "label": "policy" },
-                                    { "key": "loss/value", "label": "value" },
-                                    { "key": "loss/entropy", "label": "ent" },
-                                    { "key": "perf/rollout", "label": "roll", "unit": "s" },
-                                    { "key": "perf/train", "label": "train", "unit": "s" },
-                                    { "key": "uptime", "label": "up", "unit": "s" }
-                                ]
-                            }
+                        "type": "metric_group",
+                        "title": "Key Metrics",
+                        "height": 48.0,
+                        "cols": 8,
+                        "metrics": [
+                            { "key": "env/max_depth", "label": "depth" },
+                            { "key": "env/episode_length", "label": "turns" },
+                            { "key": "env/episode_return", "label": "return" },
+                            { "key": "env/buys", "label": "buys" },
+                            { "key": "loss/policy", "label": "policy" },
+                            { "key": "loss/value", "label": "value" },
+                            { "key": "loss/entropy", "label": "entropy" },
+                            { "key": "perf/rollout", "label": "rollout", "unit": "s" }
                         ]
                     },
                     { "type": "metric_wall", "weight": 0.56 }
@@ -109,13 +77,19 @@ pub fn default_spec(env: &str) -> Value {
     }
 }
 
-pub fn render_overview(
+pub fn render_inspect(
     s: &State,
     runs: &[usize],
     layer: &mut Vec<El>,
     w: f32,
     h: f32,
 ) -> El {
+    if s.curves_grid {
+        return el()
+            .size(w, h)
+            .child(wall::vitals_strip(s, w).absolute(0., 0.))
+            .child(plots::curves_grid(s, runs, layer, w, (h - 40.).max(200.)).absolute(0., 40.));
+    }
     let env_name = focused_env(s);
     let fallback;
     let spec = if let Some(v) = s.data.view_spec.as_ref().filter(|v| v["root"].is_object()) {
@@ -220,19 +194,25 @@ fn render_node(
 
 fn metric_group(s: &State, node: &Value, w: f32, h: f32) -> El {
     let title = node["title"].as_str().unwrap_or("Metrics");
-    let cols = node["cols"].as_u64().unwrap_or(3).clamp(1, 6) as usize;
     let items = node["metrics"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let mut box_el = rect(w, h, PANEL, 0.)
-        .child(rule(w, 1.).absolute(0., 0.))
-        .child(
+    let compact = h <= 58. && !items.is_empty();
+    let cols = if compact {
+        items.len().clamp(1, 10)
+    } else {
+        node["cols"].as_u64().unwrap_or(3).clamp(1, 8) as usize
+    };
+    let mut box_el = rect(w, h, PANEL, 0.).child(rule(w, 1.).absolute(0., 0.));
+    if !compact {
+        box_el = box_el.child(
             label(title.to_uppercase(), 10.5, MUTED)
                 .font(TextStyle::new(10.5, 600.))
                 .absolute(16., 8.),
         );
-    let body_y = 26.;
-    let body_h = (h - body_y - 6.).max(16.);
+    }
+    let body_y = if compact { 4. } else { 26. };
+    let body_h = (h - body_y - 4.).max(16.);
     let rows_n = items.len().div_ceil(cols).max(1);
-    let row_h = (body_h / rows_n as f32).min(30.);
+    let row_h = (body_h / rows_n as f32).min(if compact { 42. } else { 30. });
     let col_w = (w - 32.) / cols as f32;
     let focused_run = s.data.runs.iter().find(|r| id(r) == s.data.focus);
     for (idx, item) in items.iter().enumerate() {
@@ -264,24 +244,34 @@ fn metric_group(s: &State, node: &Value, w: f32, h: f32) -> El {
             .unwrap_or_else(|| "—".into());
         let active = s.metric == key;
         let k_owned = key.to_owned();
-        let cell = el()
-            .size((col_w - 8.).max(40.), row_h)
-            .radius(3.)
-            .fill(if active { c(RAISED) } else { c(PANEL) })
-            .hover_fill(c(RAISED))
-            .help(format!("{key}: {val_str} (click to plot)"))
-            .child(mono(lbl, 11.5, MUTED).w((col_w * 0.48).max(28.)).truncate_fade().absolute(4., 5.))
-            .child(
-                right(val_str, 12.5, if active { ICE } else { WHITE }, (col_w * 0.48).max(34.))
-                    .absolute((col_w * 0.48).max(30.), 4.),
-            )
-            .on_press(move |s: &mut State| {
-                s.metric = k_owned.clone();
-                s.curve_zoom = Default::default();
-                s.hover = None;
-                s.save_prefs();
-                s.refresh();
-            });
+        let cw = (col_w - 6.).max(44.);
+        let cell = if compact {
+            el().size(cw, row_h)
+                .radius(3.)
+                .fill(if active { c(RAISED) } else { c(PANEL) })
+                .hover_fill(c(RAISED))
+                .help(format!("{key}: {val_str} (click to plot)"))
+                .child(mono(lbl, 10.5, MUTED).w(cw - 8.).truncate_fade().absolute(6., 4.))
+                .child(mono(val_str, 13.5, if active { ICE } else { WHITE }).w(cw - 8.).truncate_fade().absolute(6., 19.))
+        } else {
+            el().size(cw, row_h)
+                .radius(3.)
+                .fill(if active { c(RAISED) } else { c(PANEL) })
+                .hover_fill(c(RAISED))
+                .help(format!("{key}: {val_str} (click to plot)"))
+                .child(mono(lbl, 11.5, MUTED).w((col_w * 0.48).max(28.)).truncate_fade().absolute(4., 5.))
+                .child(
+                    right(val_str, 12.5, if active { ICE } else { WHITE }, (col_w * 0.48).max(34.))
+                        .absolute((col_w * 0.48).max(30.), 4.),
+                )
+        }
+        .on_press(move |s: &mut State| {
+            s.metric = k_owned.clone();
+            s.curve_zoom = Default::default();
+            s.hover = None;
+            s.save_prefs();
+            s.refresh();
+        });
         box_el = box_el.child(cell.absolute(x, y));
     }
     box_el

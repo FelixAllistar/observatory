@@ -109,32 +109,14 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                         s.index = cache::RunIndex::build(s);
                     });
                 let dot = el()
-                    .size(18., 50.)
+                    .size(16., 50.)
                     .center()
-                    .help(
-                        if any_on {
-                            "Sweep plotted — click to exclude all trials"
-                        } else {
-                            "Sweep excluded — click to include all trials"
-                        }
-                        .to_owned(),
-                    )
                     .child(
-                        el().size(9., 9.)
+                        el().size(8., 8.)
                             .radius(2.5)
                             .fill(c(sw_color).alpha(if any_on { 1. } else { 0.14 }))
                             .border(1., c(sw_color)),
-                    )
-                    .on_press(move |s: &mut State| {
-                        for h in &tog_hashes {
-                            if any_on {
-                                s.selection.excluded.insert(h.clone());
-                            } else {
-                                s.selection.excluded.remove(h);
-                            }
-                        }
-                        s.selection_changed();
-                    });
+                    );
                 let running = sw.active_count > 0;
                 let ink = if any_on { WHITE } else { MUTED };
                 let name_w = if running { 98. } else { 110. };
@@ -146,11 +128,12 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                     format!("{} trials · {}", sw.runs.len(), sw.env)
                 };
                 let tip = if sw.history_path.is_empty() {
-                    sw.key.clone()
+                    format!("{} — click to inspect & expand, Ctrl+click to compare, double-click to collapse", sw.key)
                 } else {
-                    format!("Sweep: {} ({}) — click for leaderboard", sw.key, sw.history_path)
+                    format!("Sweep: {} ({}) — click to inspect & expand, Ctrl+click to compare, double-click to collapse", sw.key, sw.history_path)
                 };
                 let best_s = sw.best_score.map(num).unwrap_or_else(|| "—".into());
+                let dbl_key = sw_key.clone();
                 let info = el()
                     .size(174., 50.)
                     .child(
@@ -168,7 +151,21 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                             .truncate_fade()
                             .absolute(0., 26.),
                     )
-                    .on_press(move |s: &mut State| s.focus_sweep(&focus_key));
+                    .on_press(move |s: &mut State| s.open_sweep(&focus_key))
+                    .on_press_with(rune::Mods::CTRL, move |s: &mut State| {
+                        for h in &tog_hashes {
+                            if any_on {
+                                s.selection.excluded.insert(h.clone());
+                            } else {
+                                s.selection.excluded.remove(h);
+                            }
+                        }
+                        s.selection_changed();
+                    })
+                    .on_double_press(move |s: &mut State| {
+                        s.expanded_sweeps.remove(&dbl_key);
+                        s.index = cache::RunIndex::build(s);
+                    });
                 let mut row = rect(219., 50., if focused { RAISED } else { 0x0e121a }, 0.)
                     .hover_fill(c(PANEL))
                     .child(rule(219., 1.).absolute(0., 0.))
@@ -199,31 +196,14 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                 let dot_x = if is_trial { 18. } else { 3. };
                 let info_x = if is_trial { 48. } else { 34. };
                 let dot = el()
-                    .size(28., 50.)
-                    .role("checkbox")
-                    .label(field(r, "run_id").to_owned())
-                    .help(
-                        if on {
-                            "Plotted on chart — click to exclude"
-                        } else {
-                            "Excluded from chart — click to include"
-                        }
-                        .to_owned(),
-                    )
-                    .focusable(true)
+                    .size(22., 50.)
                     .center()
                     .child(
-                        el().size(9., 9.)
-                            .radius(5.)
-                            .fill(c(s.color(r)).alpha(if on { 1. } else { 0.12 }))
+                        el().size(8., 8.)
+                            .radius(4.)
+                            .fill(c(s.color(r)).alpha(if on { 1. } else { 0.14 }))
                             .border(1., c(s.color(r))),
-                    )
-                    .on_press(move |s: &mut State| {
-                        if !s.selection.excluded.remove(&hash) {
-                            s.selection.excluded.insert(hash.clone());
-                        }
-                        s.selection_changed();
-                    });
+                    );
                 let hash = id(r).to_string();
                 let focused = s.focused_sweep.is_none() && hash == s.data.focus;
                 let running = r["status"] == "running";
@@ -254,13 +234,17 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                 let ink = if on { WHITE } else { MUTED };
                 let avail = if is_trial { 171. } else { 185. };
                 let name_w = avail - if running { 81. } else { 69. };
+                let ctrl_hash = hash.clone();
                 let info = el()
                     .size(avail, 50.)
                     .child(
                         mono(&title_txt, 12.5, ink)
                             .w(name_w)
                             .truncate_fade()
-                            .help(field(r, "run_id").to_owned())
+                            .help(format!(
+                                "{} — click to inspect, Ctrl+click to compare multiple runs",
+                                field(r, "run_id")
+                            ))
                             .absolute(0., 7.),
                     )
                     .child(right(s.score(r), 13., ink, 55.).absolute(name_w, 6.))
@@ -281,7 +265,10 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                     )
                     .on_press({
                         let hash = hash.clone();
-                        move |s: &mut State| s.focus(&hash)
+                        move |s: &mut State| s.select_single_run(&hash, true)
+                    })
+                    .on_press_with(rune::Mods::CTRL, move |s: &mut State| {
+                        s.toggle_compare_run(&ctrl_hash);
                     });
                 let ctx_hash = hash.clone();
                 let mut row = rect(219., 50., if focused { RAISED } else { BG }, 0.)

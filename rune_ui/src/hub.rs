@@ -18,6 +18,7 @@ pub struct Data {
     pub frame: Vec<u8>,
     pub report: String,
     pub view_spec: Option<Value>,
+    pub experiments: Vec<Value>,
     pub metric: String,
 }
 fn now_unix_secs() -> f64 {
@@ -410,6 +411,7 @@ impl Hub {
         mut metric: String,
         axes: [String; 4],
         focus: String,
+        grid_metrics: Vec<String>,
         selection: super::Selection,
         previous: Option<std::sync::Arc<[u8]>>,
     ) -> Result<Option<Data>> {
@@ -508,7 +510,7 @@ impl Hub {
             let run_id = field(r, "run_id");
             let env_name = field(r, "env");
             data.focus = hash.into();
-            if tab == 0 {
+            if tab <= 1 {
                 let vpath = format!(
                     "/api/view?env={}&run={}&hash={}",
                     encode(env_name),
@@ -519,6 +521,11 @@ impl Hub {
                     if v["root"].is_object() {
                         data.view_spec = Some(v);
                     }
+                }
+            }
+            if tab == 0 {
+                if let Ok(v) = self.json("/api/experiments").await {
+                    data.experiments = v["experiments"].as_array().cloned().unwrap_or_default();
                 }
             }
             if tab == 3 {
@@ -532,12 +539,13 @@ impl Hub {
                     data.report = v["text"].as_str().unwrap_or_default().to_owned();
                 }
             }
-            if tab >= 3 {
-                data.checkpoints =
-                    self.json(&format!("/api/checkpoints?run={hash}")).await?["checkpoints"]
+            if tab >= 1 {
+                if let Ok(v) = self.json(&format!("/api/checkpoints?run={hash}")).await {
+                    data.checkpoints = v["checkpoints"]
                         .as_array()
                         .cloned()
                         .unwrap_or_default();
+                }
             }
         }
         let selected: Vec<_> = runs
@@ -556,31 +564,45 @@ impl Hub {
             .filter(|r| metrics(r).any(|k| k == score_key))
             .map(id)
             .collect::<BTreeSet<_>>();
-        // On Overview, load ONLY the focused run's wall metrics via one batched
-        // /api/run_series call instead of fanning out 122 HTTP requests x 16 runs!
-        let mut wall_cols: Option<BTreeMap<String, Vec<Sample>>> = None;
-        if tab == 0 && !data.focus.is_empty() {
-            let wpath = format!(
-                "/api/run_series?run={}&x={x}&buckets=48",
-                encode(&data.focus)
-            );
+        // Fetch full metric wall for focused run on Inspect, and for active runs on Overview
+        // (Blood hub serves /api/run_series in ~8ms per run!).
+        let mut wall_runs: Vec<String> = Vec::new();
+        if tab == 1 && !data.focus.is_empty() {
+            wall_runs.push(data.focus.clone());
+        } else if tab == 0 {
+            for r in &runs {
+                if r["status"] == "running" && selection.visible(r) && wall_runs.len() < 8 {
+                    wall_runs.push(id(r).to_owned());
+                }
+            }
+            if !data.focus.is_empty() && !wall_runs.iter().any(|h| h == &data.focus) {
+                wall_runs.push(data.focus.clone());
+            }
+        }
+        let mut wall_map: Vec<(String, BTreeMap<String, Vec<Sample>>)> = Vec::new();
+        for wh in &wall_runs {
+            let wpath = format!("/api/run_series?run={}&x={x}&buckets=48", encode(wh));
             if let Ok(bytes) = self.get(&wpath).await {
                 if let Ok(cols) = decode_run_series(&bytes) {
-                    wall_cols = Some(cols);
+                    wall_map.push((wh.clone(), cols));
                 }
             }
         }
+        let grid_set: BTreeSet<&str> = grid_metrics.iter().map(String::as_str).collect();
         for &key in &keys {
-            let hero = tab <= 1 && key == metric;
+            let hero = tab == 1 && key == metric;
+            let in_grid = tab == 1 && grid_set.contains(key);
+            let ov_score = tab == 0 && key == score_key;
             let axis = tab == 2 && axes.iter().any(|a| a == key) && key != score_key;
-            let (hashes, buckets) = if hero && tab == 0 {
-                (overview_hashes(&selected, &data.focus), 256)
-            } else if hero || axis {
-                (
-                    selected.iter().map(|r| id(r)).collect(),
-                    if hero { 512 } else { 256 },
-                )
-            } else if tab == 0 && wall_cols.is_some() {
+            let (hashes, buckets) = if hero {
+                (selected.iter().map(|r| id(r)).collect(), 512)
+            } else if in_grid {
+                (selected.iter().map(|r| id(r)).collect(), 256)
+            } else if ov_score {
+                (overview_hashes(&selected, &data.focus), 128)
+            } else if axis {
+                (selected.iter().map(|r| id(r)).collect(), 256)
+            } else if tab <= 1 && !wall_map.is_empty() {
                 series.entry(key.to_owned()).or_default();
                 continue;
             } else {
@@ -601,18 +623,16 @@ impl Hub {
                 });
             }
         }
-        if let Some(cols) = wall_cols {
-            let focus_h = data.focus.clone();
+        for (wh, cols) in wall_map {
             for (k, samples) in cols {
                 if k == score_key && !samples.is_empty() {
                     if let Some(last) = samples.last() {
-                        data.scores.entry(focus_h.clone()).or_insert(last[3]);
+                        data.scores.entry(wh.clone()).or_insert(last[3]);
                     }
                 }
-                // Never overwrite higher-resolution hero chart samples with 48-bucket wall samples.
-                let is_hero = tab == 0 && k == metric;
-                if !is_hero {
-                    series.entry(k).or_default().insert(focus_h.clone(), samples);
+                let is_hi_res = tab == 1 && (k == metric || grid_set.contains(k.as_str()));
+                if !is_hi_res {
+                    series.entry(k).or_default().insert(wh.clone(), samples);
                 }
             }
         }

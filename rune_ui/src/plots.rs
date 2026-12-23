@@ -330,15 +330,307 @@ pub fn curves_scoped(
                 s.save_prefs();
             })
             .absolute(width - 332., 13.),
+        )
+        .child(
+            link(
+                if s.curves_grid { "Hero" } else { "2×3 Grid" },
+                72.,
+                s.curves_grid,
+            )
+            .help("Switch between single Hero chart and synchronized 2×3 multi-metric Curves grid".to_owned())
+            .on_press(|s: &mut State| {
+                s.curves_grid = !s.curves_grid;
+                s.save_prefs();
+                s.refresh();
+            })
+            .absolute(width - 408., 13.),
         );
     if s.curve_zoom.is_zoomed() {
         panel = panel.child(
             link("Reset zoom", 82., true)
                 .on_press(|s: &mut State| s.curve_zoom = Zoom::default())
-                .absolute(width - 418., 13.),
+                .absolute(width - 494., 13.),
         );
     }
     lines(s, runs, panel, width - L - 30., height, sweep_scope)
+}
+
+/// Synchronized 2×3 multi-metric Curves grid sharing a single hover crosshair (`SYNC STEP`).
+pub fn curves_grid(s: &State, runs: &[usize], _layer: &mut Vec<El>, width: f32, height: f32) -> El {
+    let hdr_h = 44.;
+    let mut panel = el()
+        .size(width, height)
+        .child(rect(width, hdr_h, PANEL, 0.).absolute(0., 0.))
+        .child(rule(width, 1.).absolute(0., hdr_h - 1.));
+    let mut slider = kit().clone();
+    slider.c.layer_03 = c(BG).alpha(0.);
+    slider.c.bg_accent = c(BG).alpha(0.);
+    let mut x = 16.;
+    for t in ["steps", "uptime", "epoch"] {
+        panel = panel.child(
+            link(t, 60., s.x == t)
+                .on_press(move |s: &mut State| s.choose(Menu::XAxis, t.into()))
+                .absolute(x, 6.),
+        );
+        x += 60.;
+    }
+    panel = panel
+        .child(rule(1., 18.).absolute(x + 6., 13.))
+        .child(label(format!("EMA {:.2}", s.ema), 12.5, MUTED).absolute(x + 18., 13.))
+        .child(rect(96., 1., 0x354052, 0.).absolute(x + 86., 22.))
+        .child(rect(5. + 86. * s.ema / 0.98, 1., 0xbac8dc, 0.).absolute(x + 86., 22.))
+        .child(
+            rune_kit::Slider::new("grid-ema", s.ema)
+                .range(0.0..=0.98)
+                .step(0.01)
+                .width(96.)
+                .control_size(rune_kit::ControlSize::Mini)
+                .on_change(|s: &mut State, v, _| {
+                    s.ema = v;
+                    s.save_prefs();
+                })
+                .build(&slider)
+                .absolute(x + 86., 14.),
+        )
+        .child(
+            link("Hero", 56., false)
+                .help("Return to Hero chart + full metrics wall".to_owned())
+                .on_press(|s: &mut State| {
+                    s.curves_grid = false;
+                    s.save_prefs();
+                })
+                .absolute(width - 306., 6.),
+        )
+        .child(
+            link(
+                if s.same_env { "Same env" } else { "All envs" },
+                74.,
+                s.same_env,
+            )
+            .on_press(|s: &mut State| {
+                s.same_env = !s.same_env;
+                s.save_prefs();
+            })
+            .absolute(width - 246., 6.),
+        )
+        .child(
+            link(
+                if s.grouped {
+                    "Group by sweep"
+                } else {
+                    "Individual runs"
+                },
+                122.,
+                false,
+            )
+            .on_press(|s: &mut State| {
+                s.grouped = !s.grouped;
+                s.save_prefs();
+            })
+            .absolute(width - 166., 6.),
+        );
+    if let Some(sx) = s.sync_hover_x {
+        panel = panel.child(
+            mono(format!("SYNC {} {}", s.x.to_uppercase(), num(sx)), 11.5, ICE)
+                .absolute(x + 200., 14.),
+        );
+    }
+
+    let metrics = s.grid_metrics();
+    let cols = 2usize;
+    let rows = 3usize;
+    let cw = width / cols as f32;
+    let ch = ((height - hdr_h) / rows as f32).max(130.);
+    let f_env = focused_env(s);
+
+    for (idx, mkey) in metrics.iter().take(6).enumerate() {
+        let r_i = idx / cols;
+        let c_i = idx % cols;
+        let cx = c_i as f32 * cw;
+        let cy = hdr_h + r_i as f32 * ch;
+        let mut cell = rect(cw, ch, BG, 0.)
+            .child(rule(cw, 1.).absolute(0., ch - 1.));
+        if c_i > 0 {
+            cell = cell.child(rule(1., ch).absolute(0., 0.));
+        }
+        let pl = 48.;
+        let pt = 34.;
+        let pw = (cw - pl - 18.).max(60.);
+        let ph = (ch - pt - 26.).max(40.);
+
+        // Gather curves for this metric
+        let mut series_list: Vec<(String, u32, Vec<Sample>, bool)> = Vec::new();
+        for &ri in runs {
+            let r = &s.data.runs[ri];
+            if s.same_env && !f_env.is_empty() && field(r, "env") != f_env {
+                continue;
+            }
+            if let Some(raw) = s
+                .data
+                .series
+                .get(mkey)
+                .and_then(|m| m.get(id(r)))
+                .filter(|v| !v.is_empty())
+            {
+                let mut line = raw.clone();
+                for i in 1..line.len() {
+                    line[i][3] += s.ema * (line[i - 1][3] - line[i][3]);
+                }
+                let is_f = id(r) == s.data.focus;
+                series_list.push((sweeps::run_display(r), s.color(r), line, is_f));
+            }
+        }
+        // Optional pinned Ghost Baseline curve
+        let ghost = s.baseline.as_deref().and_then(|bh| {
+            let raw = s.data.series.get(mkey)?.get(bh).filter(|v| !v.is_empty())?;
+            let mut line = raw.clone();
+            for i in 1..line.len() {
+                line[i][3] += s.ema * (line[i - 1][3] - line[i][3]);
+            }
+            Some(line)
+        });
+
+        let focus_val = series_list
+            .iter()
+            .find(|(_, _, _, f)| *f)
+            .or_else(|| series_list.first())
+            .and_then(|(_, _, l, _)| l.last().map(|p| p[3]));
+        let mk_click = mkey.clone();
+        cell = cell
+            .child(
+                mono(mkey, 12., WHITE)
+                    .w(cw - 120.)
+                    .truncate_fade()
+                    .help("Click metric title to open in full Hero view".to_owned())
+                    .on_press(move |s: &mut State| {
+                        s.metric = mk_click.clone();
+                        s.curves_grid = false;
+                        s.save_prefs();
+                        s.refresh();
+                    })
+                    .absolute(14., 9.),
+            )
+            .child(
+                right(
+                    focus_val.map(num).unwrap_or_else(|| "—".into()),
+                    14.,
+                    WHITE,
+                    86.,
+                )
+                .absolute(cw - 102., 8.),
+            );
+
+        if series_list.is_empty() {
+            cell = cell.child(label("No samples", 12., MUTED).absolute(pl + 12., pt + ph * 0.45));
+        } else {
+            let all_pts = series_list
+                .iter()
+                .flat_map(|(_, _, l, _)| l.iter())
+                .chain(ghost.iter().flat_map(|l| l.iter()));
+            let mut xr = Range::of(all_pts.clone().map(|p| p[0]));
+            if xr.0 > 0. && xr.0 < xr.1 * 0.05 {
+                xr.0 = 0.;
+            }
+            let yr = Range::of(all_pts.map(|p| p[3])).pad();
+            // Mini gridlines
+            for v in yr.ticks(3.) {
+                let py = pt + ph * (1. - yr.frac(v));
+                cell = cell
+                    .child(el().size(pw, 1.).fill(c(0xffffff).alpha(0.06)).absolute(pl, py))
+                    .child(right(num(v), 10., MUTED, pl - 8.).absolute(2., py - 6.));
+            }
+            for v in xr.ticks(3.) {
+                let px = pl + xr.frac(v) * pw;
+                cell = cell
+                    .child(el().size(1., ph).fill(c(0xffffff).alpha(0.05)).absolute(px, pt))
+                    .child(
+                        el().size(56., 16.)
+                            .center()
+                            .child(mono(num(v), 10., MUTED))
+                            .absolute(px - 28., pt + ph + 4.),
+                    );
+            }
+            let mut shape = Shape::new();
+            if let Some(ref gline) = ghost {
+                let gpts: Vec<[f32; 2]> = gline
+                    .iter()
+                    .map(|p| [xr.frac(p[0]) * pw, (1. - yr.frac(p[3])) * ph])
+                    .collect();
+                for (si, pair) in gpts.windows(2).enumerate() {
+                    if si % 2 == 0 {
+                        shape = shape.segment(pair[0], pair[1], 1.3, rune::LineCap::Round, c(GOLD).alpha(0.75));
+                    }
+                }
+            }
+            for (_, col, line, is_f) in &series_list {
+                let ink = c(*col).alpha(if *is_f { 1.0 } else { 0.58 });
+                let sw = if *is_f { 2.0 } else { 1.15 };
+                let pts: Vec<[f32; 2]> = line
+                    .iter()
+                    .map(|p| [xr.frac(p[0]) * pw, (1. - yr.frac(p[3])) * ph])
+                    .collect();
+                for pair in pts.windows(2) {
+                    shape = shape.segment(pair[0], pair[1], sw, rune::LineCap::Round, ink);
+                }
+            }
+            cell = cell.child(
+                el().size(pw, ph)
+                    .clip_rounded(0.)
+                    .child(canvas(shape.view_box(pw, ph)).size(pw, ph))
+                    .absolute(pl, pt),
+            );
+            // Synchronized vertical hover line across all 6 charts!
+            if let Some(sx) = s.sync_hover_x {
+                if sx >= xr.0 && sx <= xr.1 {
+                    let hx = xr.frac(sx) * pw;
+                    cell = cell.child(rect(1., ph, MUTED, 0.).absolute(pl + hx, pt));
+                    if let Some((_, col, line, _)) = series_list
+                        .iter()
+                        .find(|(_, _, _, f)| *f)
+                        .or_else(|| series_list.first())
+                    {
+                        if let Some(pt_s) = at(line, sx) {
+                            let hy = (1. - yr.frac(pt_s[3])) * ph;
+                            if hy >= 0. && hy <= ph {
+                                cell = cell
+                                    .child(rect(7., 7., *col, 4.).absolute(pl + hx - 3.5, pt + hy - 3.5))
+                                    .child(
+                                        el().size(56., 18.)
+                                            .radius(3.)
+                                            .fill(c(PANEL))
+                                            .border(1., c(EDGE))
+                                            .center()
+                                            .child(mono(num(pt_s[3]), 10.5, WHITE))
+                                            .absolute(
+                                                (pl + hx + 6.).min(pl + pw - 58.),
+                                                (pt + hy - 9.).clamp(pt, pt + ph - 18.),
+                                            ),
+                                    );
+                            }
+                        }
+                    }
+                }
+            }
+            let x0 = xr.0;
+            let x1 = xr.1;
+            cell = cell.child(
+                el().key(format!("grid-hit-{idx}"))
+                    .size(pw, ph)
+                    .on_pointer_move_local(move |s: &mut State, p, _| {
+                        let frac = (p.x / pw).clamp(0.0, 1.0);
+                        s.sync_hover_x = Some(x0 + (x1 - x0) * frac);
+                    })
+                    .on_hover_change(|s: &mut State, on, _| {
+                        if !on {
+                            s.sync_hover_x = None;
+                        }
+                    })
+                    .absolute(pl, pt),
+            );
+        }
+        panel = panel.child(cell.absolute(cx, cy));
+    }
+    panel
 }
 fn legend(
     mut panel: El,
@@ -373,6 +665,8 @@ pub struct CurveKey {
     sweep_scope: String,
     env: String,
     focus: String,
+    baseline: String,
+    ckpt_n: usize,
     ema_bits: u32,
     grouped: bool,
     bands: bool,
@@ -568,6 +862,67 @@ fn build_curves(s: &State, runs: &[usize], width: f32, height: f32, sweep_scope:
         };
         hover.push((disp_name, target, col, samples, is_iqr));
     }
+    // Pinned Ghost Baseline overlay (dashed amber line)
+    if let Some(bh) = s.baseline.as_deref() {
+        if let Some(raw) = s
+            .data
+            .series
+            .get(&s.metric)
+            .and_then(|m| m.get(bh))
+            .filter(|v| !v.is_empty())
+        {
+            let mut gline = raw.clone();
+            for i in 1..gline.len() {
+                gline[i][3] += s.ema * (gline[i - 1][3] - gline[i][3]);
+            }
+            let gpath: Vec<[f32; 2]> = gline.iter().map(|p| xy(p[0], p[3])).collect();
+            let gink = c(GOLD).alpha(0.78);
+            for (si, pair) in gpath.windows(2).enumerate() {
+                if si % 2 == 0 {
+                    shape = shape.segment(pair[0], pair[1], 1.5, rune::LineCap::Round, gink);
+                }
+            }
+            let b_label = s
+                .data
+                .runs
+                .iter()
+                .find(|r| id(r) == bh)
+                .map(|r| format!("Ghost ({})", short(&sweeps::run_display(r), 12)))
+                .unwrap_or_else(|| "Ghost baseline".into());
+            hover.push((b_label, Some(bh.to_owned()), GOLD, gline, false));
+        }
+    }
+    // Checkpoint vertical markers on X = steps
+    if s.x == "steps" && !s.data.checkpoints.is_empty() {
+        let ck_col = c(GOLD).alpha(0.32);
+        for cp in &s.data.checkpoints {
+            if let Some(st) = cp["agent_steps"].as_f64() {
+                let cx_pos = x.frac(st as f32) * width;
+                if cx_pos >= 0. && cx_pos <= width {
+                    let mut y_cur = 0.0;
+                    while y_cur < h {
+                        shape = shape.segment(
+                            [cx_pos, y_cur],
+                            [cx_pos, (y_cur + 4.0).min(h)],
+                            1.0,
+                            rune::LineCap::Round,
+                            ck_col,
+                        );
+                        y_cur += 8.0;
+                    }
+                    panel = panel.child(
+                        el().size(32., 14.)
+                            .radius(2.)
+                            .fill(c(0x231d12))
+                            .border(1., c(GOLD).alpha(0.5))
+                            .center()
+                            .child(mono("CKPT", 8.5, GOLD))
+                            .absolute(L + cx_pos - 16., top + 2.),
+                    );
+                }
+            }
+        }
+    }
     panel = panel.child(
         el().size(width, h)
             .clip_rounded(0.)
@@ -608,6 +963,8 @@ fn lines(
             String::new()
         },
         focus: s.data.focus.clone(),
+        baseline: s.baseline.clone().unwrap_or_default(),
+        ckpt_n: s.data.checkpoints.len(),
         ema_bits: s.ema.to_bits(),
         grouped: s.grouped,
         bands: s.bands,
@@ -749,6 +1106,31 @@ fn lines(
                 }
             })
             .on_wheel(move |s: &mut State, ev, tx| {
+                // Horizontal tilt-wheel (ev.dx) or Shift+wheel pans the zoomed X-axis left/right!
+                let horiz = if ev.dx.abs() > ev.dy.abs() && ev.dx != 0.0 {
+                    Some(ev.dx)
+                } else if ev.mods.shift && ev.dy != 0.0 {
+                    Some(ev.dy)
+                } else {
+                    None
+                };
+                if let Some(dx) = horiz {
+                    let ranges = s
+                        .index
+                        .plots
+                        .borrow()
+                        .curves
+                        .current()
+                        .map(|p| (p.x, p.full_x));
+                    if let Some((cur, full)) = ranges {
+                        if s.curve_zoom.is_zoomed() {
+                            s.curve_zoom.x = Some(pan_axis(cur, full, -dx / width));
+                            tx.instant();
+                            return true;
+                        }
+                    }
+                    return false;
+                }
                 let factor = wheel_factor(&ev);
                 if factor == 1.0 {
                     return false;
@@ -907,6 +1289,12 @@ fn build_stars(s: &State, runs: &[usize], w: f32, height: f32) -> Stars {
     let (colors, sizes) = (range(kc), range(kz));
     let xy = |i: usize| [x.frac(points[i].0) * width, (1. - y.frac(points[i].1)) * h];
     panel = grid(panel, TOP, width, x, y, h);
+    panel = panel
+        .child(mono(format!("Y · {}", field_name(ky)), 11., MUTED).absolute(L + 8., TOP - 16.))
+        .child(
+            right(format!("X · {}", field_name(kx)), 11., MUTED, 140.)
+                .absolute(L + width - 144., TOP + h + 28.),
+        );
     let categorical = matches!(kc.as_str(), "env" | "sweep");
     let mut categories = BTreeMap::new();
     let mut items = vec![];
@@ -1100,6 +1488,30 @@ fn scatter(s: &State, runs: &[usize], mut panel: El, w: f32, height: f32) -> El 
             }
         })
         .on_wheel(move |s: &mut State, ev, tx| {
+            let horiz = if ev.dx.abs() > ev.dy.abs() && ev.dx != 0.0 {
+                Some(ev.dx)
+            } else if ev.mods.shift && ev.dy != 0.0 {
+                Some(ev.dy)
+            } else {
+                None
+            };
+            if let Some(dx) = horiz {
+                if s.star_zoom.is_zoomed() {
+                    let ranges = s
+                        .index
+                        .plots
+                        .borrow()
+                        .stars
+                        .current()
+                        .map(|st| (st.x, st.full_x));
+                    if let Some((cx, fx)) = ranges {
+                        s.star_zoom.x = Some(pan_axis(cx, fx, -dx / width));
+                        tx.instant();
+                        return true;
+                    }
+                }
+                return false;
+            }
             let factor = wheel_factor(&ev);
             if factor == 1.0 {
                 return false;

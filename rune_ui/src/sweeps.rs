@@ -396,27 +396,37 @@ pub fn leaderboard(s: &State, sweep_key: &str, layer: &mut Vec<El>, w: f32, h: f
                 .absolute(w - 196., 7.),
         )
         .child(
-            action("Curves", 62., false)
-                .on_press({
-                    let k = sw.key.clone();
-                    move |s: &mut State| {
-                        s.selection.filters[3] = k.clone();
-                        s.tab = 1;
-                        s.focused_sweep = None;
-                        s.selection_changed();
-                    }
-                })
-                .absolute(w - 134., 7.),
+            action(
+                if s.curves_grid { "Hero" } else { "2×3 Grid" },
+                70.,
+                s.curves_grid,
+            )
+            .on_press(|s: &mut State| {
+                s.curves_grid = !s.curves_grid;
+                s.save_prefs();
+                s.refresh();
+            })
+            .absolute(w - 140., 7.),
         )
         .child(
-            action("Close", 58., false)
-                .on_press(|s: &mut State| s.focused_sweep = None)
+            action("Overview", 68., false)
+                .on_press(|s: &mut State| s.navigate(0, None, None))
                 .absolute(w - 66., 7.),
         );
 
     // Chart scoped to this sweep
     let chart_h = (h * 0.43).clamp(190., 340.);
-    let chart_el = plots::curves_scoped(s, &ranked, layer, w, chart_h, Some(sweep_key));
+    let chart_el = if s.curves_grid {
+        plots::curves_grid(s, &ranked, layer, w, (h - 44.).max(200.))
+    } else {
+        plots::curves_scoped(s, &ranked, layer, w, chart_h, Some(sweep_key))
+    };
+    if s.curves_grid {
+        return el()
+            .size(w, h)
+            .child(bar.absolute(0., 0.))
+            .child(chart_el.absolute(0., 44.));
+    }
 
     // Leaderboard table
     let tbl_y = 44. + chart_h;
@@ -587,7 +597,7 @@ pub fn leaderboard(s: &State, sweep_key: &str, layer: &mut Vec<El>, w: f32, h: f
             }
         }
         rows = rows.child(row.key(format!("sw-row-{hash}")).on_press(move |s: &mut State| {
-            s.focus(&hash);
+            s.select_single_run(&hash, true);
         }));
     }
     tbl = tbl.child(rows.absolute(0., body_y));

@@ -1,26 +1,103 @@
 use super::*;
 use rune_kit::{Cell, Table, TableColumn, TableStyle};
 
-fn download(cp: &Value, name: String) -> Cell {
-    let path = field(cp, "download_url").to_owned();
+fn actions_cell(cp: &Value, name: String) -> Cell {
+    let raw_path = field(cp, "path").to_owned();
+    let dl_path = field(cp, "download_url").to_owned();
     let size = cp["file_bytes"].as_u64();
-    if !path.starts_with("/api/checkpoints/download?") {
-        return Cell::text("—");
-    }
-    Cell::el(
-        action("Download", 98., true).on_press(move |s: &mut State| {
-            let (h, hub, path, name) = (s.handle.clone(), s.hub(), path.clone(), name.clone());
-            s.notice = "Downloading…".into();
-            spawn(async move {
-                let message = hub.download(path, name, size).await.unwrap_or_else(|e| e);
-                h.update(move |s, _| s.notice = message);
+    let mut row = el().size(182., 34.);
+    let cp_path = raw_path.clone();
+    row = row.child(
+        el().size(86., 26.)
+            .radius(4.)
+            .fill(c(0x162436))
+            .border(1., c(0x2d4a66))
+            .hover_fill(c(0x1e324a))
+            .center()
+            .help(format!("Copy checkpoint path: {raw_path}"))
+            .child(mono("Copy Path", 11., ICE))
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                tx.copy(cp_path.clone());
+                s.notice = format!("Copied {cp_path}");
             })
-        }),
-    )
+            .absolute(0., 4.),
+    );
+    if dl_path.starts_with("/api/checkpoints/download?") {
+        row = row.child(
+            el().size(84., 26.)
+                .radius(4.)
+                .fill(c(PANEL))
+                .border(1., c(EDGE))
+                .hover_fill(c(RAISED))
+                .center()
+                .child(mono("Download", 11., MUTED))
+                .on_press(move |s: &mut State| {
+                    let (h, hub, path, name) =
+                        (s.handle.clone(), s.hub(), dl_path.clone(), name.clone());
+                    s.notice = "Downloading…".into();
+                    spawn(async move {
+                        let message = hub.download(path, name, size).await.unwrap_or_else(|e| e);
+                        h.update(move |s, _| s.notice = message);
+                    })
+                })
+                .absolute(92., 4.),
+        );
+    }
+    Cell::el(row)
 }
+
+fn hyper_ribbon(s: &State, w: f32) -> El {
+    let Some(r) = s.data.runs.iter().find(|r| id(r) == s.data.focus) else {
+        return el().size(w, 26.);
+    };
+    let mut bar = rect(w, 26., PANEL, 0.).child(rule(w, 1.).absolute(0., 25.));
+    let items = [
+        ("lr", "train.learning_rate"),
+        ("batch", "train.minibatch_size"),
+        ("hidden", "policy.hidden_size"),
+        ("layers", "policy.num_layers"),
+        ("gamma", "train.gamma"),
+        ("ent", "train.ent_coef"),
+        ("ckpt_int", "base.checkpoint_interval"),
+    ];
+    let mut x = 24.;
+    for (lbl, key) in items {
+        let raw = field(&r["cfg"], key);
+        if raw.is_empty() {
+            continue;
+        }
+        let val = raw
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| {
+                let a = v.abs();
+                if a == 0.0 {
+                    "0".into()
+                } else if a < 0.001 || a >= 1e6 {
+                    format!("{v:.2e}")
+                } else if a < 1.0 {
+                    format!("{v:.4}")
+                } else {
+                    num(v as f32)
+                }
+            })
+            .unwrap_or_else(|| short(raw, 14));
+        let span = (lbl.len() + val.len() + 2) as f32 * 7.2 + 16.;
+        if x + span > w - 16. {
+            break;
+        }
+        bar = bar
+            .child(mono(lbl, 11., MUTED).absolute(x, 6.))
+            .child(mono(val, 11.5, WHITE).absolute(x + (lbl.len() + 1) as f32 * 7.0, 6.));
+        x += span;
+    }
+    bar
+}
+
 fn files(s: &State, w: f32) -> El {
     if s.data.checkpoints.is_empty() {
-        return label("No checkpoints for this run", 14., MUTED);
+        return label("No checkpoints saved for this run yet", 13.5, MUTED);
     }
     let mut table = Table::new_static(
         |s: &State| s.data.checkpoints.len(),
@@ -28,17 +105,17 @@ fn files(s: &State, w: f32) -> El {
     )
     .key("checkpoints");
     for (key, width) in [
-        ("File", w - 660.),
-        ("Tag", 122.),
-        ("Steps", 122.),
-        ("Epoch", 108.),
-        ("Size", 130.),
-        ("Download", 130.),
+        ("File", (w - 670.).max(180.)),
+        ("Tag", 104.),
+        ("Steps", 110.),
+        ("Epoch", 94.),
+        ("Size", 110.),
+        ("Action", 196.),
     ] {
         table = table.column(TableColumn::new(key, key).width(width));
     }
     let mut style = TableStyle::from_kit(kit());
-    style.row_height = 46.;
+    style.row_height = 42.;
     table
         .style(style)
         .cell(|s, i, col| {
@@ -49,34 +126,51 @@ fn files(s: &State, w: f32) -> El {
                 .unwrap_or_default()
                 .to_owned();
             let bytes = cp["file_bytes"].as_f64().unwrap_or_default();
-            Cell::text(match col {
-                "File" => name,
-                "Tag" => return Cell::el(label(field(cp, "tag"), 13., WHITE)),
-                "Steps" => num(cp["agent_steps"].as_f64().unwrap_or_default() as f32),
-                "Epoch" => cp["epoch"].to_string(),
-                "Size" if bytes < 1048576. => format!("{:.1} KiB", bytes / 1024.),
-                "Size" => format!("{:.1} MiB", bytes / 1048576.),
-                _ => return download(cp, name),
-            })
-            .mono()
+            let tag = field(cp, "tag");
+            match col {
+                "File" => Cell::text(name).mono(),
+                "Tag" => {
+                    let is_best = tag.eq_ignore_ascii_case("best") || tag.eq_ignore_ascii_case("final");
+                    Cell::el(
+                        el().size(76., 22.)
+                            .radius(3.)
+                            .fill(c(if is_best { 0x132b26 } else { PANEL }))
+                            .border(1., c(if is_best { 0x215247 } else { EDGE }))
+                            .center()
+                            .child(mono(tag, 11., if is_best { MINT } else { MUTED })),
+                    )
+                }
+                "Steps" => Cell::text(num(cp["agent_steps"].as_f64().unwrap_or_default() as f32)).mono(),
+                "Epoch" => Cell::text(cp["epoch"].to_string()).mono(),
+                "Size" if bytes < 1048576. => Cell::text(format!("{:.1} KiB", bytes / 1024.)).mono(),
+                "Size" => Cell::text(format!("{:.1} MiB", bytes / 1048576.)).mono(),
+                _ => actions_cell(cp, name),
+            }
         })
         .build(s, kit())
-        .size(w - 48., 176.)
+        .size(w - 48., 162.)
 }
+
 fn diff(s: &State, runs: &[&Value], page: usize, w: f32, h: f32) -> El {
+    let q = s.cfg_search.text.trim().to_lowercase();
     let keys = runs
         .iter()
         .flat_map(|r| r["cfg"].as_object().into_iter().flat_map(|o| o.keys()))
+        .filter(|k| q.is_empty() || k.to_lowercase().contains(&q))
         .collect::<BTreeSet<_>>();
-    let shown = runs.iter().skip(page * 4).take(4);
-    let rows: Vec<_> = keys
+    let shown: Vec<&Value> = runs.iter().copied().skip(page * 4).take(4).collect();
+    let mut rows: Vec<(Vec<String>, bool)> = keys
         .into_iter()
-        .map(|k| {
-            let changed = runs
-                .iter()
-                .any(|r| r["cfg"].get(k) != runs[0]["cfg"].get(k));
+        .filter_map(|k| {
+            let changed = shown.len() > 1
+                && shown
+                    .iter()
+                    .any(|r| r["cfg"].get(k) != shown[0]["cfg"].get(k));
+            if s.cfg_diffs_only && shown.len() > 1 && !changed {
+                return None;
+            }
             let mut row = vec![k.clone()];
-            for r in shown.clone() {
+            for r in &shown {
                 let v = &r["cfg"][k];
                 row.push(if v.is_null() {
                     "—".into()
@@ -86,39 +180,69 @@ fn diff(s: &State, runs: &[&Value], page: usize, w: f32, h: f32) -> El {
                         .unwrap_or_else(|| v.to_string())
                 });
             }
-            (row, changed)
+            Some((row, changed))
         })
         .collect();
+    // Always float changed parameters to the top!
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0[0].cmp(&b.0[0])));
     let count = rows.len();
+    if count == 0 {
+        return el()
+            .size(w - 48., (h - 356.).max(80.))
+            .center()
+            .child(label(
+                if s.cfg_diffs_only && runs.len() > 1 {
+                    "All matching parameters are identical across selected runs"
+                } else {
+                    "No matching parameters"
+                },
+                13.5,
+                MUTED,
+            ));
+    }
     let mut table = Table::new_static(move |_: &State| count, |_: &State, i| i.to_string().into())
-        .key(format!("config-{page}"))
+        .key(format!(
+            "config-{page}-{}-{}",
+            s.cfg_diffs_only,
+            s.cfg_search.text.len()
+        ))
         .column(TableColumn::new("0", "Parameter").width(220.));
-    for (i, r) in shown.enumerate() {
-        table = table.column(TableColumn::new((i + 1).to_string(), field(r, "run_id")).flex(1.));
+    for (i, r) in shown.iter().enumerate() {
+        table = table.column(
+            TableColumn::new((i + 1).to_string(), sweeps::run_display(r)).flex(1.),
+        );
     }
     let mut style = TableStyle::from_kit(kit());
-    style.row_height = 38.;
+    style.row_height = 34.;
     style.cell_pad = 0.;
     table
         .style(style)
         .cell(move |_, i, col| {
             let (row, changed) = &rows[i];
-            let value = &row[col.parse::<usize>().unwrap()];
+            let ci = col.parse::<usize>().unwrap();
+            let value = &row[ci];
             Cell::el(
                 el().w_full()
-                    .h(38.)
+                    .h(34.)
+                    .fill(if *changed {
+                        c(0x121926)
+                    } else {
+                        c(BG)
+                    })
                     .child(
                         el().w_full()
                             .h(1.)
                             .fill(c(0xffffff).alpha(0.06))
-                            .absolute(0., 37.),
+                            .absolute(0., 33.),
                     )
                     .child(
                         mono(
                             value,
-                            13.,
-                            if *changed && col != "0" {
-                                0xd4b985
+                            12.5,
+                            if *changed && ci > 0 {
+                                GOLD
+                            } else if *changed {
+                                ICE
                             } else {
                                 WHITE
                             },
@@ -126,34 +250,95 @@ fn diff(s: &State, runs: &[&Value], page: usize, w: f32, h: f32) -> El {
                         .help(value.clone())
                         .w_full()
                         .truncate_fade()
-                        .absolute(0., 10.),
+                        .absolute(4., 8.),
                     ),
             )
         })
         .build(s, kit())
-        .size(w - 48., h - 348.)
+        .size(w - 48., (h - 356.).max(120.))
 }
+
 pub fn checkpoints(s: &State, runs: &[&Value], w: f32, h: f32) -> El {
     let pages = runs.len().div_ceil(4).max(1);
     let page = s.page.min(pages - 1);
+    let total_bytes: u64 = s
+        .data
+        .checkpoints
+        .iter()
+        .filter_map(|cp| cp["file_bytes"].as_u64())
+        .sum();
+    let snap_meta = format!(
+        "{} snapshots · {:.1} MiB total",
+        s.data.checkpoints.len(),
+        total_bytes as f64 / 1048576.0
+    );
     el().size(w, h)
-        .child(title("Checkpoints").absolute(24., 19.))
-        .child(label(short(focused(s), 24), 14., MUTED).absolute(190., 25.))
-        .child(label(short(&s.notice, 48), 12., GOLD).absolute(535., 26.))
-        .child(files(s, w).absolute(24., 68.))
-        .child(rule(w, 1.).absolute(0., 264.))
-        .child(title("Config diff").absolute(24., 282.))
-        .child(label("Different across selected runs", 13., GOLD).absolute(175., 287.))
+        .child(title("Checkpoints").absolute(24., 14.))
         .child(
-            action("‹", 35., false)
+            el().size(240., 24.)
+                .radius(4.)
+                .fill(c(PANEL))
+                .border(1., c(EDGE))
+                .child(
+                    mono(short(focused(s), 30), 12., ICE)
+                        .w(224.)
+                        .truncate_fade()
+                        .absolute(8., 4.),
+                )
+                .absolute(172., 16.),
+        )
+        .child(label(short(&s.notice, 52), 12., MINT).absolute(426., 20.))
+        .child(right(snap_meta, 11.5, MUTED, 220.).absolute(w - 244., 20.))
+        .child(hyper_ribbon(s, w).absolute(0., 48.))
+        .child(files(s, w).absolute(24., 82.))
+        .child(rule(w, 1.).absolute(0., 260.))
+        .child(title("Config diff").absolute(24., 274.))
+        .child(
+            label(
+                format!("Comparing {} selected runs (Ctrl+click in sidebar to add more)", runs.len()),
+                12.,
+                MUTED,
+            )
+            .absolute(162., 282.),
+        )
+        .child(
+            text_input(&s.cfg_search, TextStyle::new(12.5, 400.))
+                .key("cfg-search")
+                .size(180., 26.)
+                .padding(5.)
+                .radius(4.)
+                .fill(c(PANEL))
+                .border(1., c(EDGE))
+                .color(c(WHITE))
+                .placeholder("Filter parameters…", c(MUTED))
+                .on_edit(|s: &mut State| &mut s.cfg_search)
+                .absolute(w - 446., 277.),
+        )
+        .child(
+            el().size(90., 26.)
+                .radius(4.)
+                .fill(c(if s.cfg_diffs_only { 0x162436 } else { PANEL }))
+                .border(1., c(if s.cfg_diffs_only { ICE } else { EDGE }))
+                .hover_fill(c(RAISED))
+                .center()
+                .child(mono(
+                    "Diffs only",
+                    11.5,
+                    if s.cfg_diffs_only { WHITE } else { MUTED },
+                ))
+                .on_press(|s: &mut State| s.cfg_diffs_only = !s.cfg_diffs_only)
+                .absolute(w - 258., 277.),
+        )
+        .child(
+            action("‹", 34., false)
                 .on_press(move |s: &mut State| s.page = (page + pages - 1) % pages)
-                .absolute(w - 166., 283.),
+                .absolute(w - 156., 274.),
         )
-        .child(mono(format!("{} / {}", page + 1, pages), 12., MUTED).absolute(w - 114., 290.))
+        .child(mono(format!("{} / {}", page + 1, pages), 12., MUTED).absolute(w - 110., 282.))
         .child(
-            action("›", 35., false)
+            action("›", 34., false)
                 .on_press(move |s: &mut State| s.page = (page + 1) % pages)
-                .absolute(w - 60., 283.),
+                .absolute(w - 58., 274.),
         )
-        .child(diff(s, runs, page, w, h).absolute(24., 340.))
+        .child(diff(s, runs, page, w, h).absolute(24., 316.))
 }

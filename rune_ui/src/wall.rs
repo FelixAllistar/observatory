@@ -113,7 +113,7 @@ fn spark(line: &[Sample], w: f32, color: u32) -> El {
             (a.min(p[3]), b.max(p[3]))
         });
     // Preserve context for nearly constant throughput and timing metrics.
-    let range = (hi - lo).max(hi.abs() * 0.12);
+    let range = (hi - lo).max(hi.abs() * 0.12).max(1e-5);
     let first = line[0][0];
     let span = line.last().unwrap()[0] - first;
     let points: Vec<_> = line
@@ -125,9 +125,9 @@ fn spark(line: &[Sample], w: f32, color: u32) -> El {
                 w * (p[0] - first) / span
             };
             let y = if hi == lo {
-                12.
+                13.
             } else {
-                13. - 21. * (p[3] - (lo + hi) * 0.5) / range
+                (13. - 21. * (p[3] - (lo + hi) * 0.5) / range).clamp(2., 25.)
             };
             [x, y]
         })
@@ -135,7 +135,20 @@ fn spark(line: &[Sample], w: f32, color: u32) -> El {
     if points.len() < 2 {
         return el();
     }
-    canvas(Shape::new().stroke(points, 1.6, c(color)).view_box(w, 27.)).size(w, 27.)
+    let mut tris = Vec::with_capacity(6 * (points.len() - 1));
+    for pair in points.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        tris.extend([a, [a[0], 27.], b, [a[0], 27.], [b[0], 27.], b]);
+    }
+    let ink = c(color);
+    canvas(
+        Shape::new()
+            .triangles(tris, [ink.alpha(0.14)])
+            .stroke(points, 1.6, ink)
+            .view_box(w, 27.),
+    )
+    .size(w, 27.)
 }
 fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool) -> El {
     let on = s.metric == key;
@@ -167,9 +180,7 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
             smooth[i][3] += ema * (smooth[i - 1][3] - smooth[i][3]);
         }
         let sw = (w * 0.36).min(140.);
-        tile = tile
-            .child(mono(format!("{}{unit}", num(last[3])), 24., WHITE).absolute(18., h * 0.5))
-            .child(spark(&smooth, sw, 0x8190a7).absolute(w - sw - 18., h * 0.54));
+        let mut spark_col = 0x8190a7;
         if line.len() > 1 {
             let d = last[3] - line[line.len() - 2][3];
             let delta = if d.abs() >= 1. && d.abs() < 1000. {
@@ -182,16 +193,37 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
             } else {
                 d > 0.
             };
+            let worse = if matches!(prefix(key), "loss" | "perf" | "rnd") {
+                d > 0.
+            } else {
+                d < 0.
+            };
+            spark_col = if better {
+                MINT
+            } else if worse {
+                0xd97d7d
+            } else {
+                0x8190a7
+            };
             tile = tile.child(
                 right(
                     format!("{delta}{unit}"),
                     12.,
-                    if better { MINT } else { MUTED },
+                    if better {
+                        MINT
+                    } else if worse {
+                        0xe08a8a
+                    } else {
+                        MUTED
+                    },
                     74.,
                 )
                 .absolute(w - 91., h * 0.2),
             );
         }
+        tile = tile
+            .child(mono(format!("{}{unit}", num(last[3])), 22., WHITE).absolute(18., h * 0.5))
+            .child(spark(&smooth, sw, spark_col).absolute(w - sw - 18., h * 0.54));
     } else {
         let txt = if s.wall_loading.as_deref() == Some(s.data.focus.as_str()) {
             "Loading…"
@@ -317,7 +349,7 @@ pub fn vitals_strip(s: &State, w: f32) -> El {
             .absolute(x, 12.),
     );
     x += (env_label.len() as f32 * 8.2 + 14.).max(54.);
-    let stats_w = 576.;
+    let stats_w = 668.;
     let avail_w = (w - x - stats_w - 16.).max(80.);
     let run_w = if box_name.is_empty() {
         avail_w
@@ -413,16 +445,41 @@ pub fn vitals_strip(s: &State, w: f32) -> El {
     }
     sx += prog_w;
     for (k, v, col, adv) in [
-        ("SPS", sps, ICE, 78.),
-        ("STEPS", steps, WHITE, 76.),
-        ("UPTIME", uptime, MUTED, 84.),
-        ("EPOCH", epoch, MUTED, 68.),
+        ("SPS", sps, ICE, 74.),
+        ("STEPS", steps, WHITE, 72.),
+        ("UPTIME", uptime, MUTED, 76.),
+        ("EPOCH", epoch, MUTED, 60.),
     ] {
         bar = bar
             .child(mono(k, 10., MUTED).absolute(sx, 7.))
             .child(mono(v, 13., col).absolute(sx, 20.));
         sx += adv;
     }
+    let is_base = s.baseline.as_deref() == Some(s.data.focus.as_str());
+    let focus_h = s.data.focus.clone();
+    bar = bar.child(
+        el().size(96., 24.)
+            .radius(4.)
+            .fill(c(if is_base { 0x2a2315 } else { BG }))
+            .border(1., c(if is_base { GOLD } else { EDGE }))
+            .hover_fill(c(RAISED))
+            .center()
+            .help(
+                if is_base {
+                    "Pinned as dashed Ghost Baseline on charts — click to unpin"
+                } else {
+                    "Pin this run as a dashed Ghost Baseline on all charts"
+                }
+                .to_owned(),
+            )
+            .child(mono(
+                if is_base { "★ Baseline" } else { "Pin Baseline" },
+                11.,
+                if is_base { GOLD } else { MUTED },
+            ))
+            .on_press(move |s: &mut State| s.toggle_baseline(&focus_h))
+            .absolute((w - 110.).max(sx + 6.), 8.),
+    );
     bar
 }
 pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
