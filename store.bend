@@ -5,16 +5,23 @@ import ./puf1.bend as P
 type Axis is Data:
     X{steps: String, uptime: F32, epoch: U32}
 
+type Mark is Data:
+    M{steps: F32, uptime: F32, epoch: U32}
+
 def axis(+p: W.Bytes) -> Axis:
     X{W.wide(p), W.fp(W.skip(p, 8)), W.word(W.skip(p, 12))}
 
-def coord(x: Axis, +mode: String) -> F32:
+def mark(x: Axis) -> Mark:
     X{s, u, e} = x
+    M{Maybe.default(&2, F32, F32.read(s), 0.0), u, e}
+
+def coord(x: Mark, +mode: String) -> F32:
+    M{s, u, e} = x
     Bool.pick(F32, String.eq(mode, "epoch"), U32.to_f32(e),
-        Bool.pick(F32, String.eq(mode, "uptime"), u, Maybe.default(&2, F32, F32.read(s), 0.0)))
+        Bool.pick(F32, String.eq(mode, "uptime"), u, s))
 
 type Bucket is Data:
-    B{first: Axis, last: Axis, size: U32, count: U32, lo: F32, hi: F32, mean: F32}
+    B{first: Mark, last: Mark, size: U32, count: U32, lo: F32, hi: F32, mean: F32}
 
 type Tree is Data:
     Node{summary: Bucket, children: List<&2, Tree>}
@@ -46,17 +53,21 @@ def width(b: Bucket) -> U32:
     n
 
 # Binary carry. Only completed pairs create parents. Each node is built once.
-@unsafe def carry(xs: Forest, +t: Tree) -> Forest:
+# Past 1024 rows on a run, fold raw sub-8-row leaves into exact summary buckets
+# (keeping frames.log on disk 100% lossless) so RAM stays bounded.
+@unsafe def carry(xs: Forest, +t: Tree, +compact: Bool) -> Forest:
     match xs:
         case Nil{}:
             [t]
         case Con{+h, tail}:
-            combine(h, tail, t, U32.is_eq(width(summary(h)), width(summary(t))))
+            combine(h, tail, t, compact, U32.is_eq(width(summary(h)), width(summary(t))))
 
-@unsafe def combine(+h: Tree, xs: Forest, +t: Tree, same: Bool) -> Forest:
+@unsafe def combine(+h: Tree, xs: Forest, +t: Tree, +compact: Bool, same: Bool) -> Forest:
     match same:
         case True{}:
-            carry(xs, Node{merge(summary(h), summary(t)), [h, t]})
+            +w = width(summary(h))
+            kids = Bool.pick(List<&2, Tree>, compact && (w < 8 : U32), [], [h, t])
+            carry(xs, Node{merge(summary(h), summary(t)), kids}, compact)
         case False{}:
             t <> h <> xs
 
@@ -104,19 +115,19 @@ def row(n: Nat, +p: W.Bytes, +i: U32, +sparse: Bool, +wide: Bool,
             a[id] <- Bool.pick(U32, wide, F32.bits(narrow(v)), W.word(v))
             row(m, W.skip(v, Bool.pick(U32, wide, 8, 4)), (i + 1 : U32), sparse, wide, a)
 
-@unsafe def insert(cs: Columns, +x: Axis, a: Array<U32>) -> Columns:
+@unsafe def insert(cs: Columns, +x: Mark, a: Array<U32>, +compact: Bool) -> Columns:
     match cs:
         case Nil{}:
             []
         case Con{Col{+id, k, ts}, t}:
-            add_column(a[id], id, k, ts, t, x)
+            add_column(a[id], id, k, ts, t, x, compact)
 
 @unsafe def add_column(pair: Array<U32> & U32, id: U32, k: String, ts: Forest,
-    t: Columns, +x: Axis) -> Columns:
+    t: Columns, +x: Mark, +compact: Bool) -> Columns:
     (a, bits) = pair
     +v = W.float(bits)
     b = {B{x, x, 1, Bool.to_u32(finite(v)), v, v, v} : Bucket}
-    Col{id, k, carry(ts, Node{b, []})} <> insert(t, x, a)
+    Col{id, k, carry(ts, Node{b, []}, compact)} <> insert(t, x, a, compact)
 
 type Frame is Data:
     Frame{kind: U32, flags: U32, aux: U32, seq: U32, data: W.Bytes}
@@ -201,7 +212,7 @@ def put(rs: Runs, +r: Run) -> Runs:
     advance(h, raw, meta, gap, count, latest, end, cols, ck, eval, flags, aux,
         seq, p, box, kind)
 
-def advance(+h: String, raw: W.Bytes, meta: String, gap: U32, count: U32, latest: Axis,
+def advance(+h: String, raw: W.Bytes, meta: String, gap: U32, +count: U32, latest: Axis,
     end: W.Bytes, cols: Columns, +ck: List<&2, Checkpoint>, eval: W.Bytes, +flags: U32,
     +aux: U32, +seq: U32, +p: W.Bytes, box: String, kind: U32) -> Run:
     match kind:
@@ -217,7 +228,7 @@ def advance(+h: String, raw: W.Bytes, meta: String, gap: U32, count: U32, latest
             wide = U32.is_ne((flags .&. 1 : U32), 0)
             a = row(U32.to_nat(aux), W.skip(p, 16), 0, sparse, wide, [2143289344 : U32^10n])
             +x = axis(p)
-            Run{h, raw, meta, seq, gap, (count + 1 : U32), x, [], insert(cols, x, a), ck, eval}
+            Run{h, raw, meta, seq, gap, (count + 1 : U32), x, [], insert(cols, mark(x), a, (count >= 1024 : U32)), ck, eval}
         case 4:
             c = checkpoint(p, h, Nat.show(List.length(&2, Checkpoint, ck)))
             cs = List.append(&2, Checkpoint, ck, [c])
@@ -435,7 +446,7 @@ def level(n: Nat, +points: U32, +target: U32) -> U32:
     B{a, e, _, _, l, h, v} = b
     part(l, h, v, a, e, mode, field)
 
-def part(l: F32, h: F32, v: F32, a: Axis, e: Axis, +mode: String, field: U32) -> F32:
+def part(l: F32, h: F32, v: F32, a: Mark, e: Mark, +mode: String, field: U32) -> F32:
     match field:
         case 0:
             F32.lerp(coord(a, mode), coord(e, mode), 0.5)
@@ -486,3 +497,32 @@ def series(rs: Runs, +q: W.Fields) -> W.Bytes:
     data = blocks(sel, W.get(q, "metric"), Zoom{mode, lo, hi}, target, mode)
     count = U32.from_nat(List.length(&2, Run, sel))
     W.pack(827541072, W.pack(count, W.pack(target, W.pack(0, data))))
+
+def full_zoom(+mode: String) -> Zoom:
+    Zoom{mode, W.float(4286578688), W.float(2139095040)}
+
+def run_col(+name: String, +ts: Forest, +n: U32, +target: U32, +mode: String, tail: W.Bytes) -> W.Bytes:
+    +size = level(31n, n, target)
+    +bs = fit(select(List.reverse(&2, Tree, ts), full_zoom(mode), size, []), target)
+    +nb = W.bytes(name)
+    data = write(bs, mode, 0, write(bs, mode, 1, write(bs, mode, 2, write(bs, mode, 3, tail))))
+    W.pack(W.len(nb), W.pack(U32.from_nat(List.length(&2, Bucket, bs)),
+        W.pack(n, W.pack(0, W.cat(nb, data)))))
+
+def run_cols(cs: Columns, +n: U32, +target: U32, +mode: String) -> W.Bytes:
+    match cs:
+        case Nil{}:
+            []
+        case Con{Col{_, name, ts}, t}:
+            run_col(name, ts, n, target, mode, run_cols(t, n, target, mode))
+
+def run_series_of(r: Run, +target: U32, +mode: String) -> W.Bytes:
+    Run{+h, _, _, _, _, n, _, _, +cs, _, _} = r
+    +count = Bool.pick(U32, String.is_empty(h), 0, U32.from_nat(List.length(&2, Column, cs)))
+    data = Bool.pick(W.Bytes, String.is_empty(h), [], run_cols(cs, n, target, mode))
+    W.pack(844318288, W.pack(count, W.pack(target, W.pack(0, data))))
+
+def run_series(rs: Runs, +q: W.Fields) -> W.Bytes:
+    +mode = W.get(q, "x")
+    +target = U32.max(1, U32.min(512, W.num(W.get(q, "buckets"), 48)))
+    run_series_of(find(rs, W.get(q, "run")), target, mode)

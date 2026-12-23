@@ -120,6 +120,40 @@ fn decode(mut bytes: &[u8], out: &mut Series) -> Result<()> {
     }
     Ok(())
 }
+fn decode_run_series(mut bytes: &[u8]) -> Result<BTreeMap<String, Vec<Sample>>> {
+    let bad = "Invalid PFS2 run series";
+    if bytes.len() < 16 || &bytes[..4] != b"PFS2" {
+        return Err(bad.into());
+    }
+    let count = word(bytes, 4);
+    bytes = &bytes[16..];
+    let mut out = BTreeMap::new();
+    for _ in 0..count {
+        if bytes.len() < 16 {
+            return Err(bad.into());
+        }
+        let name_len = word(bytes, 0) as usize;
+        let n = word(bytes, 4) as usize;
+        bytes = &bytes[16..];
+        if name_len > bytes.len() {
+            return Err(bad.into());
+        }
+        let name = std::str::from_utf8(&bytes[..name_len])
+            .map_err(|_| bad)?
+            .to_owned();
+        bytes = &bytes[name_len..];
+        if n > bytes.len() / 16 {
+            return Err(bad.into());
+        }
+        let samples = (0..n)
+            .map(|i| std::array::from_fn(|k| f32::from_bits(word(bytes, 4 * (k * n + i)))))
+            .filter(|a: &Sample| a.iter().all(|v| v.is_finite()))
+            .collect();
+        out.insert(name, samples);
+        bytes = &bytes[16 * n..];
+    }
+    Ok(out)
+}
 fn encode(s: &str) -> String {
     s.bytes()
         .map(|b| {
@@ -343,6 +377,32 @@ impl Hub {
         }
         Ok(lines)
     }
+    pub async fn load_run_wall(
+        &self,
+        hash: String,
+        x: String,
+        env_name: String,
+        run_id: String,
+        need_view: bool,
+    ) -> Result<(String, String, BTreeMap<String, Vec<Sample>>, Option<Value>)> {
+        let path = format!("/api/run_series?run={}&x={x}&buckets=48", encode(&hash));
+        let cols = decode_run_series(&self.get(&path).await?)?;
+        let view_spec = if need_view {
+            let vpath = format!(
+                "/api/view?env={}&run={}&hash={}",
+                encode(&env_name),
+                encode(&run_id),
+                encode(&hash)
+            );
+            self.json(&vpath)
+                .await
+                .ok()
+                .filter(|v| v["root"].is_object())
+        } else {
+            None
+        };
+        Ok((hash, x, cols, view_spec))
+    }
     pub async fn load(
         &self,
         tab: usize,
@@ -493,20 +553,20 @@ impl Hub {
         };
         let mut missing = runs
             .iter()
-            .filter(|r| final_score(r).is_none() && metrics(r).any(|k| k == score_key))
+            .filter(|r| metrics(r).any(|k| k == score_key))
             .map(id)
             .collect::<BTreeSet<_>>();
-        // On Overview, batch all active runs + the focused run into the same single
-        // /api/series request per metric so switching between live runs is 0ms instant.
-        let mut wall_hashes: Vec<&str> = Vec::new();
-        if !data.focus.is_empty() {
-            wall_hashes.push(data.focus.as_str());
-        }
-        for r in &runs {
-            if r["status"] == "running" && selection.visible(r) {
-                let h = id(r);
-                if h != data.focus.as_str() && wall_hashes.len() < 16 {
-                    wall_hashes.push(h);
+        // On Overview, load ONLY the focused run's wall metrics via one batched
+        // /api/run_series call instead of fanning out 122 HTTP requests x 16 runs!
+        let mut wall_cols: Option<BTreeMap<String, Vec<Sample>>> = None;
+        if tab == 0 && !data.focus.is_empty() {
+            let wpath = format!(
+                "/api/run_series?run={}&x={x}&buckets=48",
+                encode(&data.focus)
+            );
+            if let Ok(bytes) = self.get(&wpath).await {
+                if let Ok(cols) = decode_run_series(&bytes) {
+                    wall_cols = Some(cols);
                 }
             }
         }
@@ -520,17 +580,9 @@ impl Hub {
                     selected.iter().map(|r| id(r)).collect(),
                     if hero { 512 } else { 256 },
                 )
-            } else if tab == 0 {
-                let metric_hashes: Vec<&str> = wall_hashes
-                    .iter()
-                    .copied()
-                    .filter(|&h| {
-                        runs.iter()
-                            .find(|r| id(r) == h)
-                            .is_some_and(|r| metrics(r).any(|m| m == key))
-                    })
-                    .collect();
-                (metric_hashes, 48)
+            } else if tab == 0 && wall_cols.is_some() {
+                series.entry(key.to_owned()).or_default();
+                continue;
             } else {
                 continue;
             };
@@ -547,6 +599,21 @@ impl Hub {
                     buckets,
                     scores_only: false,
                 });
+            }
+        }
+        if let Some(cols) = wall_cols {
+            let focus_h = data.focus.clone();
+            for (k, samples) in cols {
+                if k == score_key && !samples.is_empty() {
+                    if let Some(last) = samples.last() {
+                        data.scores.entry(focus_h.clone()).or_insert(last[3]);
+                    }
+                }
+                // Never overwrite higher-resolution hero chart samples with 48-bucket wall samples.
+                let is_hero = tab == 0 && k == metric;
+                if !is_hero {
+                    series.entry(k).or_default().insert(focus_h.clone(), samples);
+                }
             }
         }
         // Do not mix sidebar-only fallback lines into the plotted selection.
@@ -660,6 +727,24 @@ mod tests {
         assert!(hashes.contains(&"490"));
         assert_eq!(overview_hashes(&selected[..50], "49").len(), 50);
     }
+    #[test]
+    fn pfs2_decodes_named_columns() {
+        let name = b"env/score";
+        let mut bytes = b"PFS2".to_vec();
+        for n in [1u32, 48, 0, name.len() as u32, 2, 100, 0] {
+            bytes.extend(n.to_le_bytes());
+        }
+        bytes.extend(name);
+        for v in [10f32, 20., 1., 2., 5., 6., 3., 4.] {
+            bytes.extend(v.to_le_bytes());
+        }
+        let out = decode_run_series(&bytes).unwrap();
+        assert_eq!(out["env/score"][1], [20., 2., 6., 4.]);
+        for n in 0..bytes.len() {
+            assert!(decode_run_series(&bytes[..n]).is_err());
+        }
+    }
+
     #[test]
     fn pfs_arrays_preserve_hash_and_reject_truncation() {
         let mut bytes = b"PFS1".to_vec();

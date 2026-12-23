@@ -11,6 +11,7 @@ mod ocean;
 mod plots;
 mod prefs;
 mod runs;
+mod sweeps;
 mod tables;
 mod theme;
 mod viewspec;
@@ -108,15 +109,15 @@ fn num(v: f32) -> String {
         format!("{v:.2}")
     }
 }
-fn group(r: &Value) -> &str {
-    ["sweep", "sweep_id", "sweep_name"]
-        .into_iter()
-        .map(|k| field(&r["cfg"], k))
-        .find(|v| !v.is_empty())
-        .unwrap_or(field(r, "env"))
+fn group(r: &Value) -> String {
+    sweeps::group_key(r)
 }
-fn attr<'a>(r: &'a Value, k: &str) -> &'a str {
-    if k == "sweep" { group(r) } else { field(r, k) }
+fn attr(r: &Value, k: &str) -> String {
+    if k == "sweep" {
+        group(r)
+    } else {
+        field(r, k).to_owned()
+    }
 }
 #[derive(Clone, Default)]
 struct Selection {
@@ -136,7 +137,7 @@ impl Selection {
             && FILTERS
                 .iter()
                 .zip(&self.filters)
-                .all(|(k, v)| v.is_empty() || attr(r, k) == v)
+                .all(|(k, v)| v.is_empty() || attr(r, k) == *v)
             && (self.search.is_empty()
                 || ["run_id", "run_hash", "env", "host", "box", "sweep"]
                     .iter()
@@ -147,6 +148,7 @@ impl Selection {
 #[derive(Clone, Debug)]
 enum ContextTarget {
     Run(String),
+    Sweep(String),
     Metric(String),
 }
 #[derive(Clone, Debug)]
@@ -236,6 +238,12 @@ struct State {
     error: String,
     data: Data,
     seen_progress: std::collections::BTreeMap<String, (u64, u64, f64)>,
+    loaded_walls: BTreeSet<(String, String)>,
+    wall_loading: Option<String>,
+    view_cache: std::collections::BTreeMap<(String, String, String), Value>,
+    expanded_sweeps: BTreeSet<String>,
+    focused_sweep: Option<String>,
+    sweep_sort: usize,
     colors: std::collections::BTreeMap<String, u32>,
     tab: usize,
     search: TextEdit,
@@ -307,6 +315,12 @@ impl State {
             error: String::new(),
             data: Data::default(),
             seen_progress: Default::default(),
+            loaded_walls: Default::default(),
+            wall_loading: None,
+            view_cache: Default::default(),
+            expanded_sweeps: Default::default(),
+            focused_sweep: None,
+            sweep_sort: 0,
             colors: Default::default(),
             search: TextEdit::new(""),
             selection: Selection {
@@ -455,10 +469,9 @@ impl State {
                     }
                 }
                 for run in &d.runs {
+                    let gk = group(run);
                     let g_idx = self.colors.len() % PALETTE.len();
-                    self.colors
-                        .entry(group(run).into())
-                        .or_insert(PALETTE[g_idx]);
+                    self.colors.entry(gk).or_insert(PALETTE[g_idx]);
                     let r_idx = self.colors.len() % PALETTE.len();
                     self.colors
                         .entry(id(run).into())
@@ -467,13 +480,34 @@ impl State {
                 if self.data.focus != d.focus {
                     self.eval.reset();
                 }
+                if let Some(vs) = d.view_spec.clone() {
+                    if let Some(fr) = d.runs.iter().find(|r| id(r) == d.focus) {
+                        self.view_cache.insert(
+                            (field(fr, "env").into(), field(fr, "run_id").into(), d.focus.clone()),
+                            vs,
+                        );
+                    }
+                }
                 // Merge fresh series into cached series so clicking between recently-viewed
                 // or active runs renders immediately with zero "No samples" flash.
                 let mut merged = std::mem::take(&mut self.data.series);
+                let mut merged_scores = std::mem::take(&mut self.data.scores);
+                merged_scores.extend(d.scores);
+                d.scores = merged_scores;
+                let mut non_hero_loaded = 0usize;
                 for (k, lines) in d.series {
+                    if k != d.metric && lines.contains_key(&d.focus) {
+                        non_hero_loaded += 1;
+                    }
                     let entry = merged.entry(k).or_default();
                     for (hash, samples) in lines {
                         entry.insert(hash, samples);
+                    }
+                }
+                if non_hero_loaded > 0 && !d.focus.is_empty() {
+                    self.loaded_walls.insert((self.x.clone(), d.focus.clone()));
+                    if self.wall_loading.as_deref() == Some(d.focus.as_str()) {
+                        self.wall_loading = None;
                     }
                 }
                 d.series = merged;
@@ -516,15 +550,111 @@ impl State {
             });
         });
     }
+    fn fetch_run_wall(&mut self, hash: &str) {
+        let Some(r) = self.data.runs.iter().find(|r| id(r) == hash) else {
+            return;
+        };
+        let env_name = field(r, "env").to_owned();
+        let run_id = field(r, "run_id").to_owned();
+        let vkey = (env_name.clone(), run_id.clone(), hash.to_owned());
+        if let Some(vs) = self.view_cache.get(&vkey).cloned() {
+            self.data.view_spec = Some(vs);
+        }
+        let need_view = !self.view_cache.contains_key(&vkey);
+        let wall_key = (self.x.clone(), hash.to_owned());
+        if self.loaded_walls.contains(&wall_key) && !need_view {
+            self.wall_loading = None;
+            return;
+        }
+        let hub = self.hub();
+        let handle = self.handle.clone();
+        let h_owned = hash.to_owned();
+        let x_owned = self.x.clone();
+        self.wall_loading = Some(h_owned.clone());
+        spawn(async move {
+            let res = hub
+                .load_run_wall(h_owned.clone(), x_owned, env_name.clone(), run_id.clone(), need_view)
+                .await;
+            handle.update_if(move |s, tx| {
+                if s.wall_loading.as_deref() == Some(h_owned.as_str()) {
+                    s.wall_loading = None;
+                }
+                match res {
+                    Ok((rh, rx, cols, vs)) => {
+                        if let Some(v) = vs {
+                            s.view_cache.insert((env_name, run_id, rh.clone()), v.clone());
+                            if s.data.focus == rh {
+                                s.data.view_spec = Some(v);
+                            }
+                        }
+                        if rx == s.x {
+                            for (k, samples) in cols {
+                                let is_hero = s.tab == 0 && k == s.metric;
+                                let entry = s.data.series.entry(k).or_default();
+                                if !is_hero || !entry.contains_key(&rh) {
+                                    entry.insert(rh.clone(), samples);
+                                }
+                            }
+                            s.loaded_walls.insert((rx, rh));
+                            s.index.plots.borrow_mut().tiles.clear();
+                        }
+                        tx.instant();
+                        true
+                    }
+                    Err(e) => {
+                        s.error = e;
+                        tx.instant();
+                        true
+                    }
+                }
+            });
+        });
+    }
     fn focus(&mut self, hash: &str) {
+        self.focused_sweep = None;
         self.data.focus = hash.into();
         self.notice.clear();
         self.eval.reset();
         self.data.frame.clear();
         self.data.checkpoints.clear();
-        if self.tab == 0 || self.tab >= 3 || self.busy {
-            self.refresh()
+        if self.tab == 0 {
+            self.fetch_run_wall(hash);
+        } else if self.tab >= 3 {
+            self.refresh();
         }
+    }
+    fn focus_sweep(&mut self, sweep_key: &str) {
+        self.focused_sweep = Some(sweep_key.to_owned());
+        self.hover = None;
+        self.curve_zoom = Default::default();
+        self.tab = 0;
+    }
+    fn hide_sweep(&mut self, sweep_key: &str) {
+        let hashes: Vec<String> = self
+            .data
+            .runs
+            .iter()
+            .filter(|r| sweeps::sweep_id(r).as_deref() == Some(sweep_key))
+            .map(|r| id(r).to_owned())
+            .collect();
+        for h in &hashes {
+            self.selection.hidden.insert(h.clone());
+            self.selection.excluded.remove(h);
+        }
+        if self.focused_sweep.as_deref() == Some(sweep_key) {
+            self.focused_sweep = None;
+        }
+        if hashes.iter().any(|h| *h == self.data.focus) {
+            self.data.focus = self
+                .data
+                .runs
+                .iter()
+                .find(|r| self.selection.visible(r))
+                .map(|r| id(r).to_owned())
+                .unwrap_or_default();
+        }
+        prefs::save(self);
+        self.selection_changed();
     }
     fn selection_changed(&mut self) {
         self.page = 0;
@@ -550,11 +680,10 @@ impl State {
         }
         let latest = |name: &str| self.data.series.get(name)?.get(id(r))?.last().map(|p| p[3]);
         if matches!(k, "score" | "env/score") {
-            return final_score(r)
-                .or_else(|| latest(k))
-                .or_else(|| latest("env/score"))
+            return latest("env/score")
                 .or_else(|| latest("score"))
-                .or_else(|| self.data.scores.get(id(r)).copied());
+                .or_else(|| self.data.scores.get(id(r)).copied())
+                .or_else(|| final_score(r));
         }
         latest(k)
     }
@@ -563,7 +692,7 @@ impl State {
     }
     fn color(&self, r: &Value) -> u32 {
         if self.grouped {
-            self.colors.get(group(r)).copied().unwrap_or(ICE)
+            self.colors.get(&group(r)).copied().unwrap_or(ICE)
         } else {
             self.colors.get(id(r)).copied().unwrap_or(ICE)
         }
@@ -620,6 +749,7 @@ impl State {
                 self.x = v;
                 self.curve_zoom = Default::default();
                 self.data.series.clear();
+                self.loaded_walls.clear();
                 self.save_prefs();
             }
             Menu::Scatter(i) => {
@@ -801,6 +931,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(rule(width, 1.).absolute(0., 75.))
             .child(runs::sidebar(&mut layer, s, mh).absolute(0., 76.));
         let main = match s.tab {
+            0 if s.focused_sweep.is_some() => sweeps::leaderboard(
+                s,
+                s.focused_sweep.as_deref().unwrap_or_default(),
+                &mut layer,
+                mw,
+                mh,
+            ),
             0 => viewspec::render_overview(s, selected, &mut layer, mw, mh),
             1 => plots::curves(s, selected, &mut layer, mw, mh),
             2 => plots::chart(s, selected, &mut layer, mw, mh),
@@ -1015,6 +1152,67 @@ fn context_menu_overlay(s: &State, cm: &ContextMenu, w: f32, h: f32) -> El {
                 Box::new(move |s: &mut State| {
                     s.ctx_menu = None;
                     s.hide_run(&h3);
+                }),
+            ));
+        }
+        ContextTarget::Sweep(sw_key) => {
+            let k1 = sw_key.clone();
+            items.push((
+                "Open leaderboard".into(),
+                Box::new(move |s: &mut State| {
+                    s.ctx_menu = None;
+                    s.focus_sweep(&k1);
+                }),
+            ));
+            let k2 = sw_key.clone();
+            let expanded = s.expanded_sweeps.contains(sw_key);
+            items.push((
+                if expanded {
+                    "Collapse trials".into()
+                } else {
+                    "Expand trials".into()
+                },
+                Box::new(move |s: &mut State| {
+                    s.ctx_menu = None;
+                    if !s.expanded_sweeps.remove(&k2) {
+                        s.expanded_sweeps.insert(k2.clone());
+                    }
+                    s.index = cache::RunIndex::build(s);
+                }),
+            ));
+            let k3 = sw_key.clone();
+            let all_on = s
+                .index
+                .sweep_map
+                .get(sw_key)
+                .is_some_and(|sw| sw.runs.iter().all(|&i| !s.selection.excluded.contains(id(&s.data.runs[i]))));
+            items.push((
+                if all_on {
+                    "Exclude sweep".into()
+                } else {
+                    "Include sweep".into()
+                },
+                Box::new(move |s: &mut State| {
+                    s.ctx_menu = None;
+                    if let Some(sw) = s.index.sweep_map.get(&k3) {
+                        let hs: Vec<String> = sw.runs.iter().map(|&i| id(&s.data.runs[i]).to_owned()).collect();
+                        for h in hs {
+                            if all_on {
+                                s.selection.excluded.insert(h);
+                            } else {
+                                s.selection.excluded.remove(&h);
+                            }
+                        }
+                        s.selection_changed();
+                    }
+                }),
+            ));
+            let k4 = sw_key.clone();
+            items.push((
+                "Hide sweep".into(),
+                Box::new(move |s: &mut State| {
+                    s.ctx_menu = None;
+                    s.hide_sweep(&k4);
                 }),
             ));
         }

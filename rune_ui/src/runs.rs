@@ -68,112 +68,259 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
     }
     let has_hidden = !s.selection.hidden.is_empty();
     let h = height - if has_hidden { 153. } else { 127. };
-    let total = runs.len() as f32 * ROW;
+    let items = &s.index.sidebar_items;
+    let total = items.len() as f32 * ROW;
     let mut content = el().size(219., total).shrink_by(0.);
-    for idx in window(runs.len(), s.sidebar_scroll, h) {
-        let r = &s.data.runs[runs[idx]];
-        let hash = id(r).to_string();
-        let on = !s.selection.excluded.contains(&hash);
-        let dot = el()
-            .size(31., 50.)
-            .role("checkbox")
-            .label(field(r, "run_id").to_owned())
-            .help(
-                if on {
-                    "Plotted on chart — click to exclude"
+    for pos in window(items.len(), s.sidebar_scroll, h) {
+        let line = match &items[pos] {
+            cache::SidebarItem::Sweep(sw_key) => {
+                let Some(sw) = s.index.sweep_map.get(sw_key) else {
+                    continue;
+                };
+                let expanded = s.expanded_sweeps.contains(sw_key);
+                let focused = s.focused_sweep.as_deref() == Some(sw_key.as_str());
+                let all_hashes: Vec<String> = sw
+                    .runs
+                    .iter()
+                    .map(|&ri| id(&s.data.runs[ri]).to_owned())
+                    .collect();
+                let any_on = all_hashes.iter().any(|h| !s.selection.excluded.contains(h));
+                let sw_color = s.colors.get(sw_key).copied().unwrap_or(GOLD);
+                let exp_key = sw_key.clone();
+                let tog_hashes = all_hashes.clone();
+                let focus_key = sw_key.clone();
+                let ctx_key = sw_key.clone();
+                let chevron = el()
+                    .size(22., 50.)
+                    .center()
+                    .help(
+                        if expanded {
+                            "Collapse sweep trials"
+                        } else {
+                            "Expand sweep trials"
+                        }
+                        .to_owned(),
+                    )
+                    .child(mono(if expanded { "▾" } else { "▸" }, 11.5, MUTED))
+                    .on_press(move |s: &mut State| {
+                        if !s.expanded_sweeps.remove(&exp_key) {
+                            s.expanded_sweeps.insert(exp_key.clone());
+                        }
+                        s.index = cache::RunIndex::build(s);
+                    });
+                let dot = el()
+                    .size(18., 50.)
+                    .center()
+                    .help(
+                        if any_on {
+                            "Sweep plotted — click to exclude all trials"
+                        } else {
+                            "Sweep excluded — click to include all trials"
+                        }
+                        .to_owned(),
+                    )
+                    .child(
+                        el().size(9., 9.)
+                            .radius(2.5)
+                            .fill(c(sw_color).alpha(if any_on { 1. } else { 0.14 }))
+                            .border(1., c(sw_color)),
+                    )
+                    .on_press(move |s: &mut State| {
+                        for h in &tog_hashes {
+                            if any_on {
+                                s.selection.excluded.insert(h.clone());
+                            } else {
+                                s.selection.excluded.remove(h);
+                            }
+                        }
+                        s.selection_changed();
+                    });
+                let running = sw.active_count > 0;
+                let ink = if any_on { WHITE } else { MUTED };
+                let name_w = if running { 98. } else { 110. };
+                let sub = if running {
+                    format!("{} live · {} trials", sw.active_count, sw.runs.len())
+                } else if let Some(max_r) = sw.max_runs {
+                    format!("{}/{max_r} done", sw.runs.len())
                 } else {
-                    "Excluded from chart — click to include"
+                    format!("{} trials · {}", sw.runs.len(), sw.env)
+                };
+                let tip = if sw.history_path.is_empty() {
+                    sw.key.clone()
+                } else {
+                    format!("Sweep: {} ({}) — click for leaderboard", sw.key, sw.history_path)
+                };
+                let best_s = sw.best_score.map(num).unwrap_or_else(|| "—".into());
+                let info = el()
+                    .size(174., 50.)
+                    .child(
+                        mono(&sw.label, 12.5, ink)
+                            .w(name_w)
+                            .truncate_fade()
+                            .help(tip)
+                            .absolute(0., 7.),
+                    )
+                    .child(right(best_s, 13., if any_on { GOLD } else { MUTED }, 52.).absolute(name_w, 6.))
+                    .child(right(num(sw.max_steps as f32), 11.5, MUTED, 52.).absolute(name_w, 25.))
+                    .child(
+                        mono(sub, 10.5, if running { MINT } else { MUTED })
+                            .w(name_w)
+                            .truncate_fade()
+                            .absolute(0., 26.),
+                    )
+                    .on_press(move |s: &mut State| s.focus_sweep(&focus_key));
+                let mut row = rect(219., 50., if focused { RAISED } else { 0x0e121a }, 0.)
+                    .hover_fill(c(PANEL))
+                    .child(rule(219., 1.).absolute(0., 0.))
+                    .on_secondary_press(move |s: &mut State, p, _| {
+                        s.menu = None;
+                        s.ctx_menu = Some(ContextMenu {
+                            x: p.x,
+                            y: p.y,
+                            target: ContextTarget::Sweep(ctx_key.clone()),
+                        });
+                    })
+                    .child(chevron.absolute(2., 0.))
+                    .child(dot.absolute(22., 0.))
+                    .child(info.absolute(43., 0.));
+                if focused {
+                    row = row.child(rect(2., 50., sw_color, 0.).absolute(0., 0.));
                 }
-                .to_owned(),
-            )
-            .focusable(true)
-            .center()
-            .child(
-                el().size(9., 9.)
-                    .radius(5.)
-                    .fill(c(s.color(r)).alpha(if on { 1. } else { 0.12 }))
-                    .border(1., c(s.color(r))),
-            )
-            .on_press(move |s: &mut State| {
-                if !s.selection.excluded.remove(&hash) {
-                    s.selection.excluded.insert(hash.clone());
+                if running {
+                    row = row.child(live_spinner(11.).absolute(200., 19.));
                 }
-                s.selection_changed();
-            });
-        let hash = id(r).to_string();
-        let focused = hash == s.data.focus;
-        let running = r["status"] == "running";
-        let box_name = field(r, "box");
-        let sub = if !box_name.is_empty() {
-            box_name
-        } else {
-            field(r, "env")
+                row.key(format!("sw-{sw_key}"))
+            }
+            cache::SidebarItem::Trial(ri) | cache::SidebarItem::Run(ri) => {
+                let is_trial = matches!(items[pos], cache::SidebarItem::Trial(_));
+                let r = &s.data.runs[*ri];
+                let hash = id(r).to_string();
+                let on = !s.selection.excluded.contains(&hash);
+                let dot_x = if is_trial { 18. } else { 3. };
+                let info_x = if is_trial { 48. } else { 34. };
+                let dot = el()
+                    .size(28., 50.)
+                    .role("checkbox")
+                    .label(field(r, "run_id").to_owned())
+                    .help(
+                        if on {
+                            "Plotted on chart — click to exclude"
+                        } else {
+                            "Excluded from chart — click to include"
+                        }
+                        .to_owned(),
+                    )
+                    .focusable(true)
+                    .center()
+                    .child(
+                        el().size(9., 9.)
+                            .radius(5.)
+                            .fill(c(s.color(r)).alpha(if on { 1. } else { 0.12 }))
+                            .border(1., c(s.color(r))),
+                    )
+                    .on_press(move |s: &mut State| {
+                        if !s.selection.excluded.remove(&hash) {
+                            s.selection.excluded.insert(hash.clone());
+                        }
+                        s.selection_changed();
+                    });
+                let hash = id(r).to_string();
+                let focused = s.focused_sweep.is_none() && hash == s.data.focus;
+                let running = r["status"] == "running";
+                let box_name = field(r, "box");
+                let (title_txt, sub_txt) = if is_trial {
+                    let rank_txt = sweeps::sweep_id(r)
+                        .and_then(|sk| s.index.sweep_map.get(&sk))
+                        .and_then(|sw| sw.runs.iter().position(|&x| x == *ri))
+                        .map(|idx| format!("#{} ", idx + 1))
+                        .unwrap_or_default();
+                    let t = format!("{rank_txt}{}", sweeps::trial_label(r));
+                    let st = if running {
+                        "live".into()
+                    } else if let Some(tg) = final_score(r) {
+                        format!("perf {}", num(tg))
+                    } else {
+                        field(r, "status").to_owned()
+                    };
+                    (t, st)
+                } else {
+                    let sub = if !box_name.is_empty() {
+                        box_name
+                    } else {
+                        field(r, "env")
+                    };
+                    (field(r, "run_id").to_owned(), sub.to_owned())
+                };
+                let ink = if on { WHITE } else { MUTED };
+                let avail = if is_trial { 171. } else { 185. };
+                let name_w = avail - if running { 81. } else { 69. };
+                let info = el()
+                    .size(avail, 50.)
+                    .child(
+                        mono(&title_txt, 12.5, ink)
+                            .w(name_w)
+                            .truncate_fade()
+                            .help(field(r, "run_id").to_owned())
+                            .absolute(0., 7.),
+                    )
+                    .child(right(s.score(r), 13., ink, 55.).absolute(name_w, 6.))
+                    .child(
+                        right(
+                            num(s.value(r, "steps").unwrap_or_default()),
+                            12.,
+                            MUTED,
+                            55.,
+                        )
+                        .absolute(name_w, 25.),
+                    )
+                    .child(
+                        mono(sub_txt, 10.5, if running { 0x9fb0c7 } else { MUTED })
+                            .w(name_w)
+                            .truncate_fade()
+                            .absolute(0., 26.),
+                    )
+                    .on_press({
+                        let hash = hash.clone();
+                        move |s: &mut State| s.focus(&hash)
+                    });
+                let ctx_hash = hash.clone();
+                let mut row = rect(219., 50., if focused { RAISED } else { BG }, 0.)
+                    .hover_fill(c(PANEL))
+                    .on_secondary_press(move |s: &mut State, p, _| {
+                        s.menu = None;
+                        s.ctx_menu = Some(ContextMenu {
+                            x: p.x,
+                            y: p.y,
+                            target: ContextTarget::Run(ctx_hash.clone()),
+                        });
+                    })
+                    .child(dot.absolute(dot_x, 0.))
+                    .child(info.absolute(info_x, 0.));
+                if is_trial {
+                    row = row.child(
+                        el().size(1., 50.)
+                            .fill(c(0xffffff).alpha(0.08))
+                            .absolute(11., 0.),
+                    );
+                }
+                if focused {
+                    row = row.child(
+                        rect(2., 50., s.color(r), 0.)
+                            .help("Focused run (vitals & metrics wall)".to_owned())
+                            .absolute(0., 0.),
+                    );
+                }
+                if running {
+                    row = row.child(
+                        live_spinner(12.)
+                            .help("Actively streaming".to_owned())
+                            .absolute(199., 19.),
+                    );
+                }
+                row.key(format!("run-{pos}"))
+            }
         };
-        let ink = if on { WHITE } else { MUTED };
-        let name_w = if running { 104. } else { 116. };
-        let mut info = el()
-            .size(185., 50.)
-            .child(
-                mono(field(r, "run_id"), 12.5, ink)
-                    .w(name_w)
-                    .truncate_fade()
-                    .help(field(r, "run_id").to_owned())
-                    .absolute(0., 7.),
-            )
-            .child(
-                right(s.score(r), 13., ink, 55.)
-                    .absolute(name_w, 6.),
-            )
-            .child(
-                right(
-                    num(s.value(r, "steps").unwrap_or_default()),
-                    12.,
-                    MUTED,
-                    55.,
-                )
-                .absolute(name_w, 25.),
-            )
-            .on_press({
-                let hash = hash.clone();
-                move |s: &mut State| s.focus(&hash)
-            });
-        info = info.child(
-            mono(sub, 11., if running { 0x9fb0c7 } else { MUTED })
-                .w(name_w)
-                .truncate_fade()
-                .absolute(0., 26.),
-        );
-        let ctx_hash = hash.clone();
-        let mut line = rect(219., 50., if focused { RAISED } else { BG }, 0.)
-            .hover_fill(c(PANEL))
-            .on_secondary_press(move |s: &mut State, p, _| {
-                s.menu = None;
-                s.ctx_menu = Some(ContextMenu {
-                    x: p.x,
-                    y: p.y,
-                    target: ContextTarget::Run(ctx_hash.clone()),
-                });
-            })
-            .child(dot.absolute(3., 0.))
-            .child(info.absolute(34., 0.));
-        if focused {
-            line = line.child(
-                rect(2., 50., s.color(r), 0.)
-                    .help("Focused run (vitals & metrics wall)".to_owned())
-                    .absolute(0., 0.),
-            );
-        }
-        if running {
-            line = line.child(
-                live_spinner(12.)
-                    .help("Actively streaming".to_owned())
-                    .absolute(199., 19.),
-            );
-        }
-        content = content.child(
-            line.key(format!("run-{idx}"))
-                .absolute(0., idx as f32 * ROW),
-        );
+        content = content.child(line.absolute(0., pos as f32 * ROW));
     }
     if !s.index.sweeps && s.selection.filters[3].is_empty() {
         side = side.child(

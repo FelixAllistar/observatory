@@ -193,7 +193,12 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
             );
         }
     } else {
-        tile = tile.child(label("No samples", 12., MUTED).absolute(18., h * 0.5));
+        let txt = if s.wall_loading.as_deref() == Some(s.data.focus.as_str()) {
+            "Loading…"
+        } else {
+            "No samples"
+        };
+        tile = tile.child(label(txt, 12., MUTED).absolute(18., h * 0.5));
     }
     let metric = key.to_owned();
     let ctx_metric = key.to_owned();
@@ -541,6 +546,7 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
             let drop_target = s.wall.drag_over.as_deref() == Some(key.as_str());
             let mut cache = s.index.plots.borrow_mut();
             let slot = cache.tiles.entry(key.clone()).or_default();
+            let loading = s.wall_loading.as_deref() == Some(s.data.focus.as_str());
             let spec = (
                 s.data.focus.clone(),
                 width,
@@ -549,6 +555,7 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
                 s.wall.is_pinned(&env_k, key),
                 s.ema.to_bits(),
                 drop_target,
+                loading,
             );
             let cell = slot.get(spec, || {
                 let line = data

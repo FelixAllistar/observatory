@@ -504,6 +504,7 @@ type Route is Data:
     Report{}
     Experiments{}
     Series{}
+    RunSeries{}
     Latest{}
     Checkpoints{}
     Fetch{}
@@ -524,6 +525,7 @@ def route_id(+s: String) -> Route:
     Bool.pick(Route, String.eq(s, "GET /api/report"), Report{},
     Bool.pick(Route, String.eq(s, "GET /api/experiments"), Experiments{},
     Bool.pick(Route, String.eq(s, "GET /api/series"), Series{},
+    Bool.pick(Route, String.eq(s, "GET /api/run_series"), RunSeries{},
     Bool.pick(Route, String.eq(s, "GET /api/eval/latest"), Latest{},
     Bool.pick(Route, String.eq(s, "GET /api/checkpoints"), Checkpoints{},
     Bool.pick(Route, String.eq(s, "GET /api/checkpoints/download"), Fetch{},
@@ -533,7 +535,7 @@ def route_id(+s: String) -> Route:
     Bool.pick(Route, String.eq(s, "POST /auth/logout"), Logout{},
     Bool.pick(Route, String.eq(s, "GET /auth/login"), Link{},
     Bool.pick(Route, String.eq(s, "POST /auth/login"), Login{},
-        Unknown{})))))))))))))))))
+        Unknown{}))))))))))))))))))
 
 def box_row_fields(+name: String, q: String & String) -> String:
     (uri, key) = q
@@ -690,6 +692,8 @@ def serve_api(rs: S.Runs, keys: W.Fields, +r: S.Run, +q: W.Fields, range: String
             get_experiments()
         case Series{}:
             answer(binary(200, S.series(rs, q)))
+        case RunSeries{}:
+            answer(binary(200, S.run_series(rs, q)))
         case Latest{}:
             answer(latest(r))
         case Checkpoints{}:

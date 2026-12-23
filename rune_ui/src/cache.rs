@@ -7,7 +7,7 @@ use std::cell::RefCell;
 pub struct PlotCache {
     pub curves: Slot<plots::CurveKey, plots::Curves>,
     pub stars: Slot<plots::StarKey, plots::Stars>,
-    pub tiles: std::collections::BTreeMap<String, Slot<(String, f32, f32, bool, bool, u32, bool), El>>,
+    pub tiles: std::collections::BTreeMap<String, Slot<(String, f32, f32, bool, bool, u32, bool, bool), El>>,
 }
 
 pub struct Slot<K, V>(Option<(K, V)>);
@@ -28,10 +28,19 @@ impl<K: PartialEq, V> Slot<K, V> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum SidebarItem {
+    Sweep(String),
+    Trial(usize),
+    Run(usize),
+}
+
 #[derive(Default)]
 pub struct RunIndex {
     pub visible: Vec<usize>,
     pub selected: Vec<usize>,
+    pub sidebar_items: Vec<SidebarItem>,
+    pub sweep_map: std::collections::BTreeMap<String, sweeps::SweepSummary>,
     pub filters: [Vec<String>; 4],
     pub triggers: [std::cell::OnceCell<El>; 4],
     pub sweeps: bool,
@@ -46,14 +55,17 @@ impl RunIndex {
     pub fn build(s: &State) -> Self {
         let all = &s.data.runs;
         let mut index = Self::default();
-        let mut options: [BTreeSet<&str>; 4] = Default::default();
+        let mut options: [BTreeSet<String>; 4] = Default::default();
         let mut keys = BTreeSet::new();
         let mut config = BTreeSet::new();
+        let mut sweep_groups: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+        let mut sweep_order: Vec<String> = Vec::new();
         for (i, r) in all.iter().enumerate() {
             index.active += usize::from(r["status"] == "running");
             index.hidden += usize::from(s.selection.hidden.contains(id(r)));
             index.drops += r["drops"].as_u64().unwrap_or_default();
-            index.sweeps |= group(r) != field(r, "env");
+            let sw = sweeps::sweep_id(r);
+            index.sweeps |= sw.is_some();
             for (opts, k) in options.iter_mut().zip(FILTERS) {
                 opts.insert(attr(r, k));
             }
@@ -71,11 +83,41 @@ impl RunIndex {
                 if !s.selection.excluded.contains(id(r)) {
                     index.selected.push(i);
                 }
+                if let Some(sw_key) = sw {
+                    if !sweep_groups.contains_key(&sw_key) {
+                        sweep_order.push(sw_key.clone());
+                    }
+                    sweep_groups.entry(sw_key).or_default().push(i);
+                }
+            }
+        }
+        // Build ranked summaries and interleave sweeps right where their first trial appears.
+        let mut emitted_sweeps = BTreeSet::new();
+        for (k, idxs) in sweep_groups {
+            let summary = sweeps::SweepSummary::build(s, k.clone(), idxs);
+            index.sweep_map.insert(k, summary);
+        }
+        let _ = sweep_order;
+        for &i in &index.visible {
+            let r = &all[i];
+            if let Some(sw_key) = sweeps::sweep_id(r) {
+                if emitted_sweeps.insert(sw_key.clone()) {
+                    index.sidebar_items.push(SidebarItem::Sweep(sw_key.clone()));
+                    if s.expanded_sweeps.contains(&sw_key) {
+                        if let Some(sw) = index.sweep_map.get(&sw_key) {
+                            for &ti in &sw.runs {
+                                index.sidebar_items.push(SidebarItem::Trial(ti));
+                            }
+                        }
+                    }
+                }
+            } else {
+                index.sidebar_items.push(SidebarItem::Run(i));
             }
         }
         index.filters = options.map(|mut set| {
-            set.insert("");
-            set.into_iter().map(String::from).collect()
+            set.insert(String::new());
+            set.into_iter().collect()
         });
         index.metrics = keys.into_iter().map(String::from).collect();
         let defaults = ["uptime", "steps", "epoch", "score"];
