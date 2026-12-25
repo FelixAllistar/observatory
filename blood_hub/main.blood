@@ -230,7 +230,7 @@ priv fn run_agent(
         if changed {
             save_kv_file(offsets_path, pos)
         }
-        std.sys.Clock.sleep(std.time.Duration { ns: 2000000000 })
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
     }
 }
 
@@ -367,6 +367,10 @@ pub fn run_server(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         if !ssh_host.is_empty() {
             ssh_opts.push("-oBatchMode=yes")
             ssh_opts.push("-oConnectTimeout=10")
+            ssh_opts.push("-oControlMaster=auto")
+            ssh_opts.push("-oControlPath=/tmp/puf_ssh_%C")
+            ssh_opts.push("-oControlPersist=120")
+            ssh_opts.push("-oServerAliveInterval=30")
             if !ssh_key.is_empty() {
                 ssh_opts.push("-i")
                 ssh_opts.push(ssh_key)

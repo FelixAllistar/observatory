@@ -148,25 +148,26 @@ fn spark(line: &[Sample], w: f32, color: u32) -> El {
             .stroke(points, 1.6, ink)
             .view_box(w, 27.),
     )
+    .cache()
     .size(w, 27.)
 }
 fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool) -> El {
     let on = s.metric == key;
-    let mut tile = rect(w, h, if on { 0x121923 } else { PANEL }, 0.)
+    let mut tile = el()
+        .size(w, h)
+        .radius(6.)
+        .fill(c(if on { RAISED } else { PANEL }))
+        .border(1., c(if drop_target { PRIMARY } else if on { 0x375570 } else { EDGE }))
         .hover_fill(c(RAISED))
-        .child(rule(w, 1.).absolute(0., 0.))
         .child(
-            mono(key, 12.5, MUTED)
-                .w(w - 92.)
+            mono(key, 11.5, if on { PRIMARY } else { MUTED })
+                .w(w - 86.)
                 .truncate_fade()
-                .absolute(18., h * 0.2),
+                .absolute(12., 9.),
         );
-    if drop_target {
-        tile = tile.child(rect(2., h, ICE, 0.).absolute(0., 0.));
-    }
     let env_k = focused_env(s);
     if s.wall.is_pinned(env_k, key) {
-        tile = tile.child(label("★", 12., GOLD).absolute(3., h * 0.2));
+        tile = tile.child(label("★", 10.5, GOLD).absolute(3., 10.));
     }
     if let Some(last) = line.last() {
         let unit = if matches!(key, "perf/train" | "perf/rollout") {
@@ -179,8 +180,16 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
         for i in 1..smooth.len() {
             smooth[i][3] += ema * (smooth[i - 1][3] - smooth[i][3]);
         }
-        let sw = (w * 0.36).min(140.);
-        let mut spark_col = 0x8190a7;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for p in line {
+            let lo = if p[1].is_finite() { p[1].min(p[3]) } else { p[3] };
+            let hi = if p[2].is_finite() { p[2].max(p[3]) } else { p[3] };
+            min_v = min_v.min(lo);
+            max_v = max_v.max(hi);
+        }
+        let sw = (w * 0.42).min(132.);
+        let mut spark_col = 0x7a8a9e;
         if line.len() > 1 {
             let d = last[3] - line[line.len() - 2][3];
             let delta = if d.abs() >= 1. && d.abs() < 1000. {
@@ -201,36 +210,51 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
             spark_col = if better {
                 MINT
             } else if worse {
-                0xd97d7d
+                ROSE
             } else {
-                0x8190a7
+                0x7a8a9e
             };
             tile = tile.child(
                 right(
                     format!("{delta}{unit}"),
-                    12.,
+                    11.5,
                     if better {
                         MINT
                     } else if worse {
-                        0xe08a8a
+                        ROSE
                     } else {
                         MUTED
                     },
-                    74.,
+                    72.,
                 )
-                .absolute(w - 91., h * 0.2),
+                .absolute(w - 84., 10.),
             );
         }
+        let spark_y = (h - 42.).max(26.);
         tile = tile
-            .child(mono(format!("{}{unit}", num(last[3])), 22., WHITE).absolute(18., h * 0.5))
-            .child(spark(&smooth, sw, spark_col).absolute(w - sw - 18., h * 0.54));
+            .child(mono(format!("{}{unit}", num(last[3])), 19., WHITE).absolute(14., (h - 32.).max(30.)))
+            .child(spark(&smooth, sw, spark_col).absolute(w - sw - 12., spark_y));
+        if min_v.is_finite() && max_v.is_finite() {
+            let range_txt = format!("↓{}  ↑{}", num(min_v), num(max_v));
+            tile = tile
+                .child(
+                    right(range_txt, 9.5, MUTED, (sw + 12.).min(w * 0.56))
+                        .absolute(w - (sw + 12.).min(w * 0.56) - 12., (h - 16.).max(54.)),
+                )
+                .help(format!(
+                    "{key}: cur {}{unit}  ·  min {}{unit}  ·  max {}{unit}",
+                    num(last[3]),
+                    num(min_v),
+                    num(max_v)
+                ));
+        }
     } else {
         let txt = if s.wall_loading.as_deref() == Some(s.data.focus.as_str()) {
             "Loading…"
         } else {
             "No samples"
         };
-        tile = tile.child(label(txt, 12., MUTED).absolute(18., h * 0.5));
+        tile = tile.child(label(txt, 11.5, MUTED).absolute(14., (h - 26.).max(28.)));
     }
     let metric = key.to_owned();
     let ctx_metric = key.to_owned();
@@ -277,10 +301,7 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
             }
         })
         .on_press(move |s: &mut State| {
-            s.metric = metric.clone();
-            s.curve_zoom = Default::default();
-            s.hover = None;
-            s.save_prefs();
+            s.pick_metric(metric.clone());
             s.refresh()
         })
         .on_secondary_press(move |s: &mut State, p, _| {
@@ -328,54 +349,60 @@ fn fmt_uptime(secs: f32) -> String {
     }
 }
 pub fn vitals_strip(s: &State, w: f32) -> El {
-    let mut bar = rect(w, 40., PANEL, 0.).child(rule(w, 1.).absolute(0., 39.));
+    let mut bar = rect(w, 58., PANEL, 0.).child(rule(w, 1.).absolute(0., 57.));
     let Some(r) = s.data.runs.iter().find(|r| id(r) == s.data.focus) else {
-        return bar.child(label("Select or restore a run to view live vitals", 13., MUTED).absolute(18., 12.));
+        return bar.child(label("Select or restore a run to view live vitals", 13., MUTED).absolute(16., 20.));
     };
     let env_name = field(r, "env");
     let run_id = field(r, "run_id");
     let box_name = field(r, "box");
     let running = r["status"] == "running";
-    let mut x = 18.;
+    let mut x = 16.;
     if running {
-        bar = bar.child(live_spinner(12.).absolute(x, 14.));
-        x += 18.;
+        bar = bar.child(live_spinner(10.).absolute(x, 10.));
+        x += 16.;
     }
     let env_label = if env_name.is_empty() { "env" } else { env_name };
+    let env_up = env_label.to_uppercase();
+    let env_w = (env_up.len() as f32 * 6.8 + 14.).max(52.);
     bar = bar.child(
-        label(env_label.to_uppercase(), 12.5, if running { MINT } else { WHITE })
-            .font(TextStyle::new(12.5, 600.))
+        el().size(env_w, 18.)
+            .radius(4.)
+            .fill(c(if running { 0x1D3347 } else { RAISED }))
+            .border(1., c(if running { 0x375570 } else { EDGE }))
+            .center()
             .help(format!("Environment: {env_label}"))
-            .absolute(x, 12.),
+            .child(mono(&env_up, 10., if running { PRIMARY } else { WHITE }))
+            .absolute(x, 6.),
     );
-    x += (env_label.len() as f32 * 8.2 + 14.).max(54.);
-    let stats_w = 668.;
-    let avail_w = (w - x - stats_w - 16.).max(80.);
+    x += env_w + 10.;
+    let avail_w = (w - x - 124.).max(120.);
     let run_w = if box_name.is_empty() {
         avail_w
     } else {
-        (run_id.len() as f32 * 7.6 + 6.).min(avail_w * 0.58)
+        (run_id.len() as f32 * 7.6 + 6.).min(avail_w * 0.62)
     };
     bar = bar.child(
-        mono(run_id, 12.5, WHITE)
+        mono(run_id, 13., WHITE)
             .w(run_w)
             .truncate_fade()
             .help(format!("Run ID: {run_id}"))
-            .absolute(x, 12.),
+            .absolute(x, 7.),
     );
     if !box_name.is_empty() {
         let bx = x + run_w + 6.;
         let bw = (avail_w - run_w - 14.).max(40.);
         bar = bar
-            .child(mono("·", 12.5, MUTED).absolute(bx, 12.))
+            .child(mono("·", 12., MUTED).absolute(bx, 7.))
             .child(
-                mono(box_name, 12.5, MUTED)
+                mono(box_name, 12., MUTED)
                     .w(bw)
                     .truncate_fade()
                     .help(format!("Box: {box_name}"))
-                    .absolute(bx + 12., 12.),
+                    .absolute(bx + 12., 7.),
             );
     }
+
     let score = s.score(r);
     let sps_val = s.value(r, "SPS");
     let sps = sps_val.map(num).unwrap_or_else(|| "—".into());
@@ -394,13 +421,14 @@ pub fn vitals_strip(s: &State, w: f32) -> El {
         .value(r, "epoch")
         .map(|v| format!("{}", v as u64))
         .unwrap_or_else(|| "—".into());
-    let mut sx = (w - stats_w).max(x + avail_w + 12.);
+
+    let y2 = 31.;
+    let mut sx = 16.;
     bar = bar
-        .child(mono("SCORE", 10., MUTED).absolute(sx, 7.))
-        .child(mono(score, 13., WHITE).absolute(sx, 20.));
-    sx += 66.;
-    // Progress + ETA tied right beside SPS
-    let prog_w = 194.;
+        .child(mono("SCORE", 10.5, MUTED).absolute(sx, y2 + 3.))
+        .child(mono(&score, 15., WHITE).absolute(sx + 44., y2));
+    sx += 44. + (score.len() as f32 * 9.5).max(52.) + 18.;
+
     if let (Some(cur), Some(tot)) = (steps_val, total_val) {
         let pct = (cur / tot).clamp(0.0, 1.0) as f32;
         let eta = if running {
@@ -412,7 +440,7 @@ pub fn vitals_strip(s: &State, w: f32) -> El {
             None
         };
         let top_txt = if let Some(ref e) = eta {
-            format!("{:.1}% · ~{e}", pct * 100.0)
+            format!("{:.1}% ~{e}", pct * 100.0)
         } else if r["status"] == "done" || pct >= 0.999 {
             "DONE".into()
         } else {
@@ -423,100 +451,97 @@ pub fn vitals_strip(s: &State, w: f32) -> El {
         } else {
             format!("Progress: {} / {} ({:.2}%)", num(cur as f32), num(tot as f32), pct * 100.0)
         };
-        let bar_w = 174.;
+        let p_w = 188.;
         bar = bar.child(
-            el().size(prog_w, 40.)
+            el().size(p_w, 22.)
                 .help(tip)
-                .child(mono("PROGRESS", 10., MUTED).absolute(0., 7.))
-                .child(right(top_txt, 10.5, if running { MINT } else { WHITE }, bar_w - 58.).absolute(58., 7.))
-                .child(el().size(bar_w, 3.).radius(1.5).fill(c(0xffffff).alpha(0.10)).absolute(0., 25.))
+                .child(mono("PROGRESS", 10.5, MUTED).absolute(0., 3.))
+                .child(mono(&top_txt, 11.5, if running { PRIMARY } else { WHITE }).absolute(62., 2.))
+                .child(el().size(p_w - 8., 2.5).radius(1.25).fill(c(HIGHEST)).absolute(0., 18.))
                 .child(
-                    el().size((bar_w * pct).max(if pct > 0.0 { 2.0 } else { 0.0 }), 3.)
-                        .radius(1.5)
-                        .fill(c(if running { MINT } else { ICE }))
-                        .absolute(0., 25.),
+                    el().size(((p_w - 8.) * pct).max(if pct > 0.0 { 2.0 } else { 0.0 }), 2.5)
+                        .radius(1.25)
+                        .fill(c(PRIMARY))
+                        .absolute(0., 18.),
                 )
-                .absolute(sx, 0.),
+                .absolute(sx, y2),
         );
-    } else {
-        bar = bar
-            .child(mono("PROGRESS", 10., MUTED).absolute(sx, 7.))
-            .child(mono("—", 13., MUTED).absolute(sx, 20.));
+        sx += p_w + 14.;
     }
-    sx += prog_w;
-    for (k, v, col, adv) in [
-        ("SPS", sps, ICE, 74.),
-        ("STEPS", steps, WHITE, 72.),
-        ("UPTIME", uptime, MUTED, 76.),
-        ("EPOCH", epoch, MUTED, 60.),
+    for (k, v, col) in [
+        ("SPS", sps, PRIMARY),
+        ("STEPS", steps, WHITE),
+        ("UPTIME", uptime, WHITE),
+        ("EPOCH", epoch, MUTED),
     ] {
+        let kl = k.len() as f32 * 6.8 + 6.;
+        let vl = (v.len() as f32 * 7.8).max(36.);
+        if sx + kl + vl > w - 122. {
+            break;
+        }
         bar = bar
-            .child(mono(k, 10., MUTED).absolute(sx, 7.))
-            .child(mono(v, 13., col).absolute(sx, 20.));
-        sx += adv;
+            .child(mono(k, 10.5, MUTED).absolute(sx, y2 + 3.))
+            .child(mono(v, 12.5, col).absolute(sx + kl, y2 + 2.));
+        sx += kl + vl + 16.;
     }
+
     let is_base = s.baseline.as_deref() == Some(s.data.focus.as_str());
     let focus_h = s.data.focus.clone();
     bar = bar.child(
-        el().size(96., 24.)
-            .radius(4.)
-            .fill(c(if is_base { 0x2a2315 } else { BG }))
-            .border(1., c(if is_base { GOLD } else { EDGE }))
-            .hover_fill(c(RAISED))
-            .center()
-            .help(
-                if is_base {
-                    "Pinned as dashed Ghost Baseline on charts — click to unpin"
-                } else {
-                    "Pin this run as a dashed Ghost Baseline on all charts"
-                }
-                .to_owned(),
-            )
-            .child(mono(
-                if is_base { "★ Baseline" } else { "Pin Baseline" },
-                11.,
-                if is_base { GOLD } else { MUTED },
-            ))
-            .on_press(move |s: &mut State| s.toggle_baseline(&focus_h))
-            .absolute((w - 110.).max(sx + 6.), 8.),
+        pill(
+            if is_base { "★ Baseline" } else { "Pin Baseline" },
+            98.,
+            is_base,
+        )
+        .help(
+            if is_base {
+                "Pinned as dashed Ghost Baseline on charts — click to unpin"
+            } else {
+                "Pin this run as a dashed Ghost Baseline on all charts"
+            }
+            .to_owned(),
+        )
+        .on_press(move |s: &mut State| s.toggle_baseline(&focus_h))
+        .absolute(w - 114., 28.),
     );
     bar
 }
 pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
-    let mut view = el()
-        .size(w, height)
-        .child(rect(w, 46., PANEL, 0.).absolute(0., 0.))
-        .child(rule(w, 1.).absolute(0., 0.))
-        .child(label("Metrics", 15., WHITE).absolute(18., 13.));
-    let mut x = 84.;
+    let mut view = rect(w, height, BG, 0.)
+        .child(
+            label("Metrics", 13.5, WHITE)
+                .font(TextStyle::new(13.5, 600.))
+                .absolute(16., 10.),
+        );
+    let mut x = 78.;
     for (i, t) in GROUPS.iter().enumerate() {
         let width = 18. + t.len() as f32 * 7.;
         view = view.child(
             link(t, width, s.wall.filter == i)
                 .key(format!("group-{t}"))
                 .on_press(move |s: &mut State| s.wall.filter = i)
-                .absolute(x, 8.),
+                .absolute(x, 4.),
         );
         x += width;
     }
     let env_k = focused_env(s).to_owned();
     let has_hidden = s.wall.has_hidden(&env_k);
-    let end = if has_hidden { w - 90. } else { w };
+    let end = if has_hidden { w - 88. } else { w - 8. };
     let search_w = 156.;
-    let search_x = (end - 118. - search_w - 8.).max(x + 12.);
+    let search_x = (end - 116. - search_w - 8.).max(x + 12.);
     if search_x + search_w <= end - 114. {
         view = view.child(
-            text_input(&s.wall.search, TextStyle::new(12.5, 400.))
+            text_input(&s.wall.search, TextStyle::new(12., 400.))
                 .key("metric-search")
-                .size(search_w, 26.)
+                .size(search_w, 24.)
                 .padding(5.)
                 .radius(4.)
-                .fill(c(BG))
+                .fill(c(SURFACE_LOWEST))
                 .border(1., c(EDGE))
                 .color(c(WHITE))
-                .placeholder("Search metrics…", c(MUTED))
+                .placeholder("Filter metrics…", c(MUTED))
                 .on_edit(|s: &mut State| &mut s.wall.search)
-                .absolute(search_x, 10.),
+                .absolute(search_x, 7.),
         );
     }
     let env_pin = env_k.clone();
@@ -530,7 +555,7 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
                 } else {
                     "Pin"
                 },
-                54.,
+                52.,
                 false,
             )
             .key("pin")
@@ -539,7 +564,7 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
                 s.wall.toggle_pin(&env_pin, &k);
                 s.save_prefs();
             })
-            .absolute(end - 111., 8.),
+            .absolute(end - 108., 4.),
         )
         .child(
             action(
@@ -557,16 +582,16 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
                 s.wall.toggle_hidden(&env_hide, &k);
                 s.save_prefs();
             })
-            .absolute(end - 58., 8.),
+            .absolute(end - 56., 4.),
         );
     if has_hidden {
         view = view.child(
-            action("Show all", 80., false)
+            action("Show all", 76., false)
                 .on_press(move |s: &mut State| {
                     s.wall.clear_hidden(&env_show);
                     s.save_prefs();
                 })
-                .absolute(w - 90., 8.),
+                .absolute(w - 86., 4.),
         );
     }
     let q = s.wall.search.text.trim().to_lowercase();
@@ -579,8 +604,11 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
         })
         .collect();
     let cols = 4;
-    let width = w / cols as f32;
-    let available = (height - 46.).max(40.);
+    let pad = 12.;
+    let gap = 8.;
+    let inner_w = (w - pad * 2.).max(200.);
+    let width = (inner_w - gap * (cols - 1) as f32) / cols as f32;
+    let available = (height - 38. - pad * 0.5).max(40.);
     if s.data.focus.is_empty() && runs.is_empty() {
         let msg = if !s.selection.hidden.is_empty() {
             "All runs are hidden — click Restore in the sidebar"
@@ -591,17 +619,17 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
             el().size(w, available)
                 .center()
                 .child(label(msg, 14., MUTED))
-                .absolute(0., 46.),
+                .absolute(0., 38.),
         );
     }
-    let h = (available / 3.).max(76.);
-    let mut grid = scroll("metric-wall", w, available);
+    let h = ((available - gap * 2.) / 3.).clamp(66., 84.);
+    let mut grid = scroll("metric-wall", inner_w, available);
     for chunk in keys.chunks(cols) {
-        let mut row = el().size(w, h);
+        let mut row = el().size(inner_w, h + gap);
         for (i, key) in chunk.iter().enumerate() {
             let data = &s.data.series[key];
             let drop_target = s.wall.drag_over.as_deref() == Some(key.as_str());
-            let mut cache = s.index.plots.borrow_mut();
+            let mut cache = s.plots.borrow_mut();
             let slot = cache.tiles.entry(key.clone()).or_default();
             let loading = s.wall_loading.as_deref() == Some(s.data.focus.as_str());
             let spec = (
@@ -613,6 +641,7 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
                 s.ema.to_bits(),
                 drop_target,
                 loading,
+                s.metric_gen(key),
             );
             let cell = slot.get(spec, || {
                 let line = data
@@ -620,12 +649,9 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
                     .map_or(&[][..], Vec::as_slice);
                 tile(s, key, line, width, h, drop_target)
             });
-            row = row.child(cell.clone().absolute(i as f32 * width, 0.));
-        }
-        for i in 1..cols {
-            row = row.child(rule(1., h).absolute(i as f32 * width, 0.));
+            row = row.child(cell.clone().absolute(i as f32 * (width + gap), 0.));
         }
         grid = grid.child(row);
     }
-    view.child(grid.absolute(0., 46.))
+    view.child(grid.absolute(pad, 38.))
 }

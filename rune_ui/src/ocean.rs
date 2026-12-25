@@ -18,7 +18,7 @@ fn noise(x: f32, y: f32) -> f32 {
     row(j) * (1. - v) + row(j + 1) * v
 }
 fn texture() -> Pixels {
-    let (w, h) = (1600, 1024);
+    let (w, h) = (960, 600);
     let mut pixels = Vec::with_capacity(w * h * 4);
     for j in 0..h {
         for i in 0..w {
@@ -62,14 +62,14 @@ fn texture() -> Pixels {
     }
     // Sparse, sub-point flecks of light above the horizon, dimmer than data marks.
     for n in 0..105 {
-        let x = (hash(n, 12) * 1570.) as usize + 15;
-        let y = (hash(n, 44) * 610.) as usize + 90;
+        let x = (hash(n, 12) * (w as f32 - 30.)) as usize + 15;
+        let y = (hash(n, 44) * (h as f32 * 0.60)) as usize + 54;
         let gain = 22. + hash(n, 87).powi(3) * 154.;
-        let spread = 1. + gain / 38.;
-        for j in y - 7..=y + 7 {
-            for i in x - 7..=x + 7 {
+        let spread = 1. + gain / 48.;
+        for j in y.saturating_sub(5)..=(y + 5).min(h - 1) {
+            for i in x.saturating_sub(5)..=(x + 5).min(w - 1) {
                 let d = (i.abs_diff(x).pow(2) + j.abs_diff(y).pow(2)) as f32;
-                let intensity = gain * ((-d / spread).exp() + 0.08 * (-d / 29.).exp());
+                let intensity = gain * ((-d / spread).exp() + 0.08 * (-d / 20.).exp());
                 let offset = (j * w + i) * 4;
                 for (channel, scale) in [0.77, 0.83, 1.].into_iter().enumerate() {
                     pixels[offset + channel] =

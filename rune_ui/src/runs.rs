@@ -1,39 +1,108 @@
 use super::*;
 
-const ROW: f32 = 50.;
+const SIDE_W: f32 = 236.;
+const ROW: f32 = 46.;
+
 fn window(count: usize, scroll: f32, height: f32) -> std::ops::Range<usize> {
     let offset = scroll.clamp(0., (count as f32 * ROW - height).max(0.));
     (offset.div_euclid(ROW) as usize).saturating_sub(4)
         ..count.min(((offset + height) / ROW).ceil() as usize + 4)
 }
+
 fn search_icon() -> El {
     let lens = Shape::new()
         .stroke(
-            (0..=24)
+            (0..=20)
                 .map(|i| {
-                    let t = i as f32 * std::f32::consts::TAU / 24.;
-                    [6. + 5. * t.cos(), 6. + 5. * t.sin()]
+                    let t = i as f32 * std::f32::consts::TAU / 20.;
+                    [5.5 + 4.5 * t.cos(), 5.5 + 4.5 * t.sin()]
                 })
                 .collect::<Vec<_>>(),
-            1.,
+            1.1,
             c(MUTED),
         )
-        .stroke(vec![[10., 10.], [14., 14.]], 1., c(MUTED))
-        .view_box(15., 15.);
-    canvas(lens).size(15., 15.).absolute(15., 18.)
+        .stroke(vec![[9., 9.], [13., 13.]], 1.1, c(MUTED))
+        .view_box(14., 14.);
+    canvas(lens).cache().size(14., 14.).absolute(14., 15.)
 }
+
+/// Crisp vector sweep icon (3-branch parallel fan) so sweeps are immediately recognizable
+/// without needing a highlighted row box.
+fn sweep_icon(color: u32, filled: bool) -> El {
+    let ink = c(color).alpha(if filled { 1.0 } else { 0.45 });
+    let shape = Shape::new()
+        .segment([2., 6.], [6., 6.], 1.2, rune::LineCap::Round, ink)
+        .segment([6., 6.], [10.5, 2.2], 1.1, rune::LineCap::Round, ink)
+        .segment([6., 6.], [10.5, 6.], 1.1, rune::LineCap::Round, ink)
+        .segment([6., 6.], [10.5, 9.8], 1.1, rune::LineCap::Round, ink)
+        .rounded_rect([0.5, 4.5, 3., 3.], 1.5, ink)
+        .rounded_rect([9.5, 1., 2.5, 2.5], 1.25, ink)
+        .rounded_rect([9.5, 4.75, 2.5, 2.5], 1.25, ink)
+        .rounded_rect([9.5, 8.5, 2.5, 2.5], 1.25, ink)
+        .view_box(13., 12.);
+    canvas(shape).cache().size(13., 12.)
+}
+
+/// Selection state indicator circle:
+/// - Focused + selected: solid dot with crisp outer halo ring
+/// - Selected (plotted): solid dot
+/// - Unselected: hollow circle outline
+fn run_dot(color: u32, selected: bool, focused: bool) -> El {
+    let mut box_el = el().size(18., ROW).center();
+    if focused && selected {
+        box_el = box_el
+            .child(
+                el().size(14., 14.)
+                    .radius(7.)
+                    .border(1.2, c(color).alpha(0.65))
+                    .absolute(2., (ROW - 14.) * 0.5),
+            )
+            .child(
+                el().size(8., 8.)
+                    .radius(4.)
+                    .fill(c(color))
+                    .absolute(5., (ROW - 8.) * 0.5),
+            );
+    } else if selected {
+        box_el = box_el.child(
+            el().size(8., 8.)
+                .radius(4.)
+                .fill(c(color))
+                .absolute(5., (ROW - 8.) * 0.5),
+        );
+    } else {
+        box_el = box_el.child(
+            el().size(8., 8.)
+                .radius(4.)
+                .fill(c(color).alpha(if focused { 0.25 } else { 0.0 }))
+                .border(1.2, c(color).alpha(if focused { 0.9 } else { 0.55 }))
+                .absolute(5., (ROW - 8.) * 0.5),
+        );
+    }
+    box_el
+}
+
 pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
-    thread_local! {static ICON:El=search_icon();}
+    thread_local! { static ICON: El = search_icon(); }
     let runs = &s.index.visible;
+    let in_env = s.active_env.is_some();
     let mut side = el()
-        .size(220., height)
-        .child(rule(1., height).absolute(219., 0.))
+        .size(SIDE_W, height)
+        .fill(c(PANEL))
+        .child(rule(1., height).absolute(SIDE_W - 1., 0.))
         .child(ICON.with(Clone::clone))
         .child(
-            text_input(&s.search, TextStyle::new(14., 400.))
-                .size(164., 30.)
+            text_input(&s.search, TextStyle::new(13., 400.))
+                .size(SIDE_W - 44., 28.)
                 .color(c(WHITE))
-                .placeholder("Search runs…", c(MUTED))
+                .placeholder(
+                    if let Some(ae) = s.active_env.as_deref() {
+                        format!("Search {ae} runs…")
+                    } else {
+                        "Search runs…".into()
+                    },
+                    c(MUTED),
+                )
                 .on_edit(|s: &mut State| &mut s.search)
                 .on_input_change(|s: &mut State, tx| {
                     s.selection.search = s.search.text.to_lowercase();
@@ -41,22 +110,33 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                     s.selection_changed();
                 })
                 .key("search")
-                .absolute(37., 15.),
+                .absolute(34., 9.),
         )
-        .child(rule(190., 1.).absolute(15., 45.))
-        .child(rule(219., 1.).absolute(0., 83.));
+        .child(rule(SIDE_W - 20., 1.).absolute(10., 40.))
+        .child(rule(SIDE_W - 1., 1.).absolute(0., 76.));
+
     for i in 0..FILTERS.len() {
+        if i == 0 && in_env {
+            continue;
+        }
         if i == 3 && s.selection.filters[i].is_empty() && !s.index.sweeps {
             continue;
         }
-        let (x, y, w) = [
-            (8., 54., 72.),
-            (79., 54., 79.),
-            (76., height - 30., 66.),
-            (5., height - 30., 73.),
-        ][i];
-        // Closed selects need no overlay. Reuse the trigger even for hubs
-        // with a different sweep or box name for every run.
+        let (x, y, w) = if in_env {
+            [
+                (0., 0., 0.),
+                (8., 47., 138.),
+                (76., height - 29., 68.),
+                (6., height - 29., 70.),
+            ][i]
+        } else {
+            [
+                (8., 47., 74.),
+                (82., 47., 78.),
+                (76., height - 29., 68.),
+                (6., height - 29., 70.),
+            ][i]
+        };
         let slot = Menu::Filter(i);
         let mut build = || pick(s, layer, slot, w, s.index.filters[i].clone());
         let trigger = if s.menu == Some(slot) {
@@ -66,11 +146,15 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
         };
         side = side.child(trigger.absolute(x, y));
     }
+
     let has_hidden = !s.selection.hidden.is_empty();
-    let h = height - if has_hidden { 153. } else { 127. };
+    let top_y = 77.;
+    let bot_h = if has_hidden { 62. } else { 36. };
+    let h = (height - top_y - bot_h).max(40.);
     let items = &s.index.sidebar_items;
     let total = items.len() as f32 * ROW;
-    let mut content = el().size(219., total).shrink_by(0.);
+    let mut content = el().size(SIDE_W - 1., total).shrink_by(0.);
+
     for pos in window(items.len(), s.sidebar_scroll, h) {
         let line = match &items[pos] {
             cache::SidebarItem::Sweep(sw_key) => {
@@ -78,7 +162,6 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                     continue;
                 };
                 let expanded = s.expanded_sweeps.contains(sw_key);
-                let focused = s.focused_sweep.as_deref() == Some(sw_key.as_str());
                 let all_hashes: Vec<String> = sw
                     .runs
                     .iter()
@@ -91,7 +174,7 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                 let focus_key = sw_key.clone();
                 let ctx_key = sw_key.clone();
                 let chevron = el()
-                    .size(22., 50.)
+                    .size(18., ROW)
                     .center()
                     .help(
                         if expanded {
@@ -101,55 +184,51 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                         }
                         .to_owned(),
                     )
-                    .child(mono(if expanded { "▾" } else { "▸" }, 11.5, MUTED))
+                    .child(mono(if expanded { "▾" } else { "▸" }, 11., MUTED))
                     .on_press(move |s: &mut State| {
                         if !s.expanded_sweeps.remove(&exp_key) {
                             s.expanded_sweeps.insert(exp_key.clone());
                         }
                         s.index = cache::RunIndex::build(s);
                     });
-                let dot = el()
-                    .size(16., 50.)
+                let icon = el()
+                    .size(18., ROW)
                     .center()
-                    .child(
-                        el().size(8., 8.)
-                            .radius(2.5)
-                            .fill(c(sw_color).alpha(if any_on { 1. } else { 0.14 }))
-                            .border(1., c(sw_color)),
-                    );
+                    .child(sweep_icon(sw_color, any_on));
                 let running = sw.active_count > 0;
                 let ink = if any_on { WHITE } else { MUTED };
-                let name_w = if running { 98. } else { 110. };
+                let avail = SIDE_W - 44.;
+                let name_w = avail - if running { 76. } else { 64. };
                 let sub = if running {
                     format!("{} live · {} trials", sw.active_count, sw.runs.len())
                 } else if let Some(max_r) = sw.max_runs {
                     format!("{}/{max_r} done", sw.runs.len())
                 } else {
-                    format!("{} trials · {}", sw.runs.len(), sw.env)
+                    format!("{} trials", sw.runs.len())
                 };
                 let tip = if sw.history_path.is_empty() {
-                    format!("{} — click to inspect & expand, Ctrl+click to compare, double-click to collapse", sw.key)
+                    format!("Sweep: {} — click to inspect, Ctrl+click to toggle, double-click to collapse", sw.key)
                 } else {
-                    format!("Sweep: {} ({}) — click to inspect & expand, Ctrl+click to compare, double-click to collapse", sw.key, sw.history_path)
+                    format!("Sweep: {} ({}) — click to inspect, Ctrl+click to toggle, double-click to collapse", sw.key, sw.history_path)
                 };
                 let best_s = sw.best_score.map(num).unwrap_or_else(|| "—".into());
                 let dbl_key = sw_key.clone();
                 let info = el()
-                    .size(174., 50.)
+                    .size(avail, ROW)
                     .child(
-                        mono(&sw.label, 12.5, ink)
+                        mono(&sw.label, 12., ink)
                             .w(name_w)
                             .truncate_fade()
                             .help(tip)
                             .absolute(0., 7.),
                     )
-                    .child(right(best_s, 13., if any_on { GOLD } else { MUTED }, 52.).absolute(name_w, 6.))
-                    .child(right(num(sw.max_steps as f32), 11.5, MUTED, 52.).absolute(name_w, 25.))
+                    .child(right(best_s, 12.5, if any_on { GOLD } else { MUTED }, 52.).absolute(name_w, 6.))
+                    .child(right(num(sw.max_steps as f32), 11., MUTED, 52.).absolute(name_w, 23.))
                     .child(
-                        mono(sub, 10.5, if running { MINT } else { MUTED })
+                        mono(sub, 10.5, if running { PRIMARY } else { MUTED })
                             .w(name_w)
                             .truncate_fade()
-                            .absolute(0., 26.),
+                            .absolute(0., 24.),
                     )
                     .on_press(move |s: &mut State| s.open_sweep(&focus_key))
                     .on_press_with(rune::Mods::CTRL, move |s: &mut State| {
@@ -166,9 +245,9 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                         s.expanded_sweeps.remove(&dbl_key);
                         s.index = cache::RunIndex::build(s);
                     });
-                let mut row = rect(219., 50., if focused { RAISED } else { 0x0e121a }, 0.)
-                    .hover_fill(c(PANEL))
-                    .child(rule(219., 1.).absolute(0., 0.))
+                // Same clean flat background as normal runs — NO permanent dark highlight box!
+                let mut row = rect(SIDE_W - 1., ROW, PANEL, 0.)
+                    .hover_fill(c(RAISED))
                     .on_secondary_press(move |s: &mut State, p, _| {
                         s.menu = None;
                         s.ctx_menu = Some(ContextMenu {
@@ -177,14 +256,11 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                             target: ContextTarget::Sweep(ctx_key.clone()),
                         });
                     })
-                    .child(chevron.absolute(2., 0.))
-                    .child(dot.absolute(22., 0.))
-                    .child(info.absolute(43., 0.));
-                if focused {
-                    row = row.child(rect(2., 50., sw_color, 0.).absolute(0., 0.));
-                }
+                    .child(chevron.absolute(3., 0.))
+                    .child(icon.absolute(20., 0.))
+                    .child(info.absolute(40., 0.));
                 if running {
-                    row = row.child(live_spinner(11.).absolute(200., 19.));
+                    row = row.child(live_spinner(10.).absolute(SIDE_W - 19., 18.));
                 }
                 row.key(format!("sw-{sw_key}"))
             }
@@ -193,19 +269,9 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                 let r = &s.data.runs[*ri];
                 let hash = id(r).to_string();
                 let on = !s.selection.excluded.contains(&hash);
-                let dot_x = if is_trial { 18. } else { 3. };
-                let info_x = if is_trial { 48. } else { 34. };
-                let dot = el()
-                    .size(22., 50.)
-                    .center()
-                    .child(
-                        el().size(8., 8.)
-                            .radius(4.)
-                            .fill(c(s.color(r)).alpha(if on { 1. } else { 0.14 }))
-                            .border(1., c(s.color(r))),
-                    );
-                let hash = id(r).to_string();
                 let focused = s.focused_sweep.is_none() && hash == s.data.focus;
+                let dot_x = if is_trial { 18. } else { 6. };
+                let info_x = if is_trial { 40. } else { 28. };
                 let running = r["status"] == "running";
                 let box_name = field(r, "box");
                 let (title_txt, sub_txt) = if is_trial {
@@ -232,36 +298,37 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                     (field(r, "run_id").to_owned(), sub.to_owned())
                 };
                 let ink = if on { WHITE } else { MUTED };
-                let avail = if is_trial { 171. } else { 185. };
-                let name_w = avail - if running { 81. } else { 69. };
+                let avail = SIDE_W - info_x - 4.;
+                let name_w = avail - if running { 76. } else { 64. };
                 let ctrl_hash = hash.clone();
+                let shift_hash = hash.clone();
                 let info = el()
-                    .size(avail, 50.)
+                    .size(avail, ROW)
                     .child(
-                        mono(&title_txt, 12.5, ink)
+                        mono(&title_txt, 12., ink)
                             .w(name_w)
                             .truncate_fade()
                             .help(format!(
-                                "{} — click to inspect, Ctrl+click to compare multiple runs",
+                                "{} — click: inspect · Ctrl+click: toggle · Shift+click: select range",
                                 field(r, "run_id")
                             ))
                             .absolute(0., 7.),
                     )
-                    .child(right(s.score(r), 13., ink, 55.).absolute(name_w, 6.))
+                    .child(right(s.score(r), 12.5, ink, 54.).absolute(name_w, 6.))
                     .child(
                         right(
                             num(s.value(r, "steps").unwrap_or_default()),
-                            12.,
+                            11.,
                             MUTED,
-                            55.,
+                            54.,
                         )
-                        .absolute(name_w, 25.),
+                        .absolute(name_w, 23.),
                     )
                     .child(
-                        mono(sub_txt, 10.5, if running { 0x9fb0c7 } else { MUTED })
+                        mono(sub_txt, 10.5, if running { PRIMARY } else { MUTED })
                             .w(name_w)
                             .truncate_fade()
-                            .absolute(0., 26.),
+                            .absolute(0., 24.),
                     )
                     .on_press({
                         let hash = hash.clone();
@@ -269,10 +336,14 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                     })
                     .on_press_with(rune::Mods::CTRL, move |s: &mut State| {
                         s.toggle_compare_run(&ctrl_hash);
+                    })
+                    .on_press_with(rune::Mods::SHIFT, move |s: &mut State| {
+                        s.select_range_to(&shift_hash);
                     });
                 let ctx_hash = hash.clone();
-                let mut row = rect(219., 50., if focused { RAISED } else { BG }, 0.)
-                    .hover_fill(c(PANEL))
+                // NO permanent row highlight — circle communicates selection cleanly!
+                let mut row = rect(SIDE_W - 1., ROW, PANEL, 0.)
+                    .hover_fill(c(RAISED))
                     .on_secondary_press(move |s: &mut State, p, _| {
                         s.menu = None;
                         s.ctx_menu = Some(ContextMenu {
@@ -281,27 +352,20 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                             target: ContextTarget::Run(ctx_hash.clone()),
                         });
                     })
-                    .child(dot.absolute(dot_x, 0.))
+                    .child(run_dot(s.color(r), on, focused).absolute(dot_x, 0.))
                     .child(info.absolute(info_x, 0.));
                 if is_trial {
                     row = row.child(
-                        el().size(1., 50.)
-                            .fill(c(0xffffff).alpha(0.08))
+                        el().size(1., ROW)
+                            .fill(c(EDGE))
                             .absolute(11., 0.),
-                    );
-                }
-                if focused {
-                    row = row.child(
-                        rect(2., 50., s.color(r), 0.)
-                            .help("Focused run (vitals & metrics wall)".to_owned())
-                            .absolute(0., 0.),
                     );
                 }
                 if running {
                     row = row.child(
-                        live_spinner(12.)
+                        live_spinner(10.)
                             .help("Actively streaming".to_owned())
-                            .absolute(199., 19.),
+                            .absolute(SIDE_W - 19., 18.),
                     );
                 }
                 row.key(format!("run-{pos}"))
@@ -309,6 +373,7 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
         };
         content = content.child(line.absolute(0., pos as f32 * ROW));
     }
+
     if !s.index.sweeps && s.selection.filters[3].is_empty() {
         side = side.child(
             link(
@@ -317,7 +382,7 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                 } else {
                     "Hide <1M"
                 },
-                68.,
+                66.,
                 s.selection.hide_smoke,
             )
             .help("Hide stopped/finished smoke tests under 1M steps".to_owned())
@@ -326,13 +391,20 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                 s.save_prefs();
                 s.selection_changed();
             })
-            .absolute(4., height - 35.),
+            .absolute(4., height - 34.),
         );
     }
-    for (i, t) in ["All", "None", "Running"].iter().enumerate() {
-        side = side.child(
-            action(t, [34., 42., 65.][i], false)
-                .on_press(move |s: &mut State| {
+
+    // Running filter pill + All / None quick toggles
+    let run_only = s.index.visible.iter().all(|&i| {
+        let r = &s.data.runs[i];
+        let on = !s.selection.excluded.contains(id(r));
+        on == (r["status"] == "running")
+    }) && s.index.active > 0;
+    side = side
+        .child(
+            pill("Running", 66., run_only)
+                .on_press(|s: &mut State| {
                     let ids: Vec<_> = s
                         .index
                         .visible
@@ -343,7 +415,7 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                         })
                         .collect();
                     for (key, active) in ids {
-                        if i == 0 || i == 2 && active {
+                        if active {
                             s.selection.excluded.remove(&key);
                         } else {
                             s.selection.excluded.insert(key);
@@ -351,67 +423,76 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                     }
                     s.selection_changed();
                 })
-                .absolute(
-                    [144., 176., 154.][i],
-                    if i == 2 { 50. } else { height - 35. },
-                ),
+                .absolute(SIDE_W - 76., 45.),
+        )
+        .child(rule(SIDE_W - 1., 1.).absolute(0., height - bot_h));
+
+    for (i, t) in ["All", "None"].iter().enumerate() {
+        side = side.child(
+            action(t, [34., 42.][i], false)
+                .on_press(move |s: &mut State| {
+                    let ids: Vec<_> = s
+                        .index
+                        .visible
+                        .iter()
+                        .map(|&i| id(&s.data.runs[i]).to_string())
+                        .collect();
+                    for key in ids {
+                        if i == 0 {
+                            s.selection.excluded.remove(&key);
+                        } else {
+                            s.selection.excluded.insert(key);
+                        }
+                    }
+                    s.selection_changed();
+                })
+                .absolute([SIDE_W - 82., SIDE_W - 46.][i], height - 34.),
         );
     }
+
     if has_hidden {
         let hidden_n = s.selection.hidden.len();
         side = side
-            .child(rule(219., 1.).absolute(0., height - 63.))
+            .child(rule(SIDE_W - 1., 1.).absolute(0., height - 61.))
             .child(
-                el().size(219., 26.)
-                    .hover_fill(c(PANEL))
-                    .child(
-                        label(format!("{hidden_n} hidden"), 12., MUTED)
-                            .absolute(14., 5.),
-                    )
-                    .child(
-                        label("Restore", 12., ICE)
-                            .absolute(158., 5.),
-                    )
-                    .on_press(|s: &mut State| {
-                        s.restore_hidden_runs();
-                    })
-                    .absolute(0., height - 62.),
+                el().size(SIDE_W - 1., 26.)
+                    .hover_fill(c(RAISED))
+                    .child(label(format!("{hidden_n} hidden"), 11.5, MUTED).absolute(12., 5.))
+                    .child(label("Restore", 11.5, PRIMARY).absolute(SIDE_W - 62., 5.))
+                    .on_press(|s: &mut State| s.restore_hidden_runs())
+                    .absolute(0., height - 60.),
             );
     }
+
     if runs.is_empty() {
-        let mut empty = col().size(219., h).center().gap(10.);
+        let mut empty = col().size(SIDE_W - 1., h).center().gap(10.);
         if has_hidden {
             empty = empty
-                .child(label(format!("{} runs hidden", s.selection.hidden.len()), 13., MUTED))
-                .child(
-                    action("Restore hidden", 124., true).on_press(|s: &mut State| {
-                        s.restore_hidden_runs();
-                    }),
-                );
+                .child(label(format!("{} runs hidden", s.selection.hidden.len()), 12.5, MUTED))
+                .child(action("Restore hidden", 118., true).on_press(|s: &mut State| s.restore_hidden_runs()));
         } else if !s.data.runs.is_empty() {
             empty = empty
-                .child(label("No matching runs", 13., MUTED))
-                .child(
-                    action("Clear filters", 112., false).on_press(|s: &mut State| {
-                        s.search = TextEdit::new("");
-                        s.selection.search.clear();
-                        s.selection.filters = Default::default();
-                        s.selection_changed();
-                    }),
-                );
+                .child(label("No matching runs", 12.5, MUTED))
+                .child(action("Clear filters", 108., false).on_press(|s: &mut State| {
+                    s.search = TextEdit::new("");
+                    s.selection.search.clear();
+                    s.selection.filters = Default::default();
+                    s.selection_changed();
+                }));
         } else {
-            empty = empty.child(label("No runs yet", 13., MUTED));
+            empty = empty.child(label("No runs yet", 12.5, MUTED));
         }
-        side = side.child(empty.absolute(0., 90.));
+        side = side.child(empty.absolute(0., top_y));
     } else {
-        let list = scroll("runs", 219., h)
+        let list = scroll("runs", SIDE_W - 1., h)
             .child(content)
             .on_scroll_offset_state(|s: &mut State, pos, tx| {
                 s.sidebar_scroll = pos.offset[1];
                 tx.instant();
             });
-        side = side.child(list.absolute(0., 90.));
+        side = side.child(list.absolute(0., top_y));
     }
+
     if total > h {
         let max = total - h;
         let thumb = (h * h / total).max(24.);
@@ -424,7 +505,7 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                 .child(
                     el().size(3., thumb)
                         .radius(1.5)
-                        .fill(c(MUTED).alpha(0.46))
+                        .fill(c(MUTED).alpha(0.4))
                         .absolute(4., y),
                 )
                 .on_drag_any(move |d, tx| {
@@ -438,7 +519,7 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                     tx.scroll_to_y("runs", (d.y - d.data).clamp(0., travel) * max / travel);
                     tx.instant();
                 })
-                .absolute(209., 90.),
+                .absolute(SIDE_W - 11., top_y),
         );
     }
     side
@@ -447,9 +528,9 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
 #[test]
 fn virtual_window_clamps_and_overscans() {
     assert_eq!(window(0, 0., 597.), 0..0);
-    assert_eq!(window(500, 0., 597.), 0..16);
-    assert_eq!(window(500, 10010., 597.), 196..217);
-    assert_eq!(window(500, 30000., 597.), 484..500);
+    assert_eq!(window(500, 0., 597.), 0..17);
+    assert_eq!(window(500, 10010., 597.), 213..235);
+    assert_eq!(window(500, 30000., 597.), 483..500);
     assert_eq!(window(3, 30000., 597.), 0..3);
-    assert_eq!(window(10000, 10010., 597.), 196..217);
+    assert_eq!(window(10000, 10010., 597.), 213..235);
 }

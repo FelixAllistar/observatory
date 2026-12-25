@@ -307,67 +307,93 @@ PY
                 python3 - "$views" <<'PY'
 import json, os, sys
 views = sys.argv[1]
+
+def make_spec(name, env_scope, kpis, grid_metrics):
+    return {
+        "schemaVersion": 2,
+        "name": name,
+        "scope": env_scope,
+        "sidebar_metric": "env/score",
+        "grid_metrics": grid_metrics,
+        "pages": {
+            "home": {
+                "type": "col",
+                "children": [
+                    {"type": "env_strip", "height": "auto"},
+                    {"type": "active_fleet", "height": "auto"},
+                    {"type": "experiment_dag", "weight": 1.0},
+                ],
+            },
+            "overview": {
+                "type": "col",
+                "children": [
+                    {"type": "active_fleet", "height": "auto"},
+                    {"type": "experiment_dag", "weight": 1.0},
+                ],
+            },
+            "inspect": {
+                "type": "col",
+                "children": [
+                    {"type": "vitals", "height": 58.0},
+                    {"type": "hero_chart", "weight": 0.50},
+                    {"type": "kpi_strip", "height": 44.0, "metrics": kpis},
+                    {"type": "metric_wall", "weight": 0.50},
+                ],
+            },
+            "curves": {
+                "type": "col",
+                "children": [
+                    {"type": "vitals", "height": 58.0},
+                    {"type": "curves_grid", "weight": 1.0},
+                ],
+            },
+            "constellation": {"type": "constellation"},
+            "eval": {"type": "eval_viewer"},
+            "checkpoints": {"type": "checkpoints_view"},
+        },
+    }
+
 specs = {
-    os.path.join(views, "global.json"): {
-        "schemaVersion": 1, "name": "Global", "scope": "global",
-        "root": {"type": "col", "children": [
-            {"type": "vitals", "height": 40},
-            {"type": "hero_chart", "weight": 0.48},
-            {"type": "metric_wall", "weight": 0.52},
-        ]}
-    },
-    os.path.join(views, "envs", "craftax.json"): {
-        "schemaVersion": 1, "name": "Craftax", "scope": "env:craftax",
-        "root": {"type": "col", "children": [
-            {"type": "vitals", "height": 40},
-            {"type": "hero_chart", "weight": 0.44},
-            {"type": "row", "height": 96, "children": [
-                {"type": "metric_group", "title": "Progression", "cols": 3, "metrics": [
-                    {"key": "env/score", "label": "score"},
-                    {"key": "env/achievement_rate", "label": "ach"},
-                    {"key": "env/episode_length", "label": "ep_len"},
-                    {"key": "env/floor_5_troll_mines", "label": "F5"},
-                    {"key": "env/floor_6_fire_realm", "label": "F6"},
-                    {"key": "env/floor_7_ice_realm", "label": "F7"},
-                ]},
-                {"type": "metric_group", "title": "Losses & Perf", "cols": 3, "metrics": [
-                    {"key": "loss/policy", "label": "policy"},
-                    {"key": "loss/value", "label": "value"},
-                    {"key": "loss/entropy", "label": "ent"},
-                    {"key": "perf/rollout", "label": "roll", "unit": "s"},
-                    {"key": "perf/train", "label": "train", "unit": "s"},
-                    {"key": "SPS", "label": "SPS"},
-                ]},
-            ]},
-            {"type": "metric_wall", "weight": 0.56},
-        ]}
-    },
-    os.path.join(views, "envs", "nethack.json"): {
-        "schemaVersion": 1, "name": "NetHack", "scope": "env:nethack",
-        "root": {"type": "col", "children": [
-            {"type": "vitals", "height": 40},
-            {"type": "hero_chart", "weight": 0.44},
-            {"type": "row", "height": 96, "children": [
-                {"type": "metric_group", "title": "Dungeon", "cols": 3, "metrics": [
-                    {"key": "env/score", "label": "score"},
-                    {"key": "env/max_depth", "label": "depth"},
-                    {"key": "env/episode_length", "label": "turns"},
-                    {"key": "env/episode_return", "label": "ret"},
-                    {"key": "env/buys", "label": "buys"},
-                    {"key": "SPS", "label": "SPS"},
-                ]},
-                {"type": "metric_group", "title": "Losses & Perf", "cols": 3, "metrics": [
-                    {"key": "loss/policy", "label": "policy"},
-                    {"key": "loss/value", "label": "value"},
-                    {"key": "loss/entropy", "label": "ent"},
-                    {"key": "perf/rollout", "label": "roll", "unit": "s"},
-                    {"key": "perf/train", "label": "train", "unit": "s"},
-                    {"key": "uptime", "label": "up", "unit": "s"},
-                ]},
-            ]},
-            {"type": "metric_wall", "weight": 0.56},
-        ]}
-    },
+    os.path.join(views, "global.json"): make_spec(
+        "Global", "global",
+        [
+            {"key": "env/episode_return", "label": "return"},
+            {"key": "env/episode_length", "label": "ep_len"},
+            {"key": "loss/policy", "label": "policy"},
+            {"key": "loss/value", "label": "value"},
+            {"key": "loss/entropy", "label": "entropy"},
+            {"key": "perf/rollout", "label": "rollout", "unit": "s"},
+        ],
+        ["env/score", "env/episode_return", "env/episode_length", "loss/policy", "loss/entropy", "SPS"],
+    ),
+    os.path.join(views, "envs", "craftax.json"): make_spec(
+        "Craftax", "env:craftax",
+        [
+            {"key": "env/achievement_rate", "label": "ach"},
+            {"key": "env/episode_length", "label": "ep_len"},
+            {"key": "env/floor_5_troll_mines", "label": "F5"},
+            {"key": "env/floor_6_fire_realm", "label": "F6"},
+            {"key": "loss/policy", "label": "policy"},
+            {"key": "loss/value", "label": "value"},
+            {"key": "loss/entropy", "label": "entropy"},
+            {"key": "perf/rollout", "label": "rollout", "unit": "s"},
+        ],
+        ["env/score", "env/episode_return", "env/achievement_rate", "env/floor_5_troll_mines", "loss/entropy", "SPS"],
+    ),
+    os.path.join(views, "envs", "nethack.json"): make_spec(
+        "NetHack", "env:nethack",
+        [
+            {"key": "env/max_depth", "label": "depth"},
+            {"key": "env/episode_length", "label": "turns"},
+            {"key": "env/episode_return", "label": "return"},
+            {"key": "env/buys", "label": "buys"},
+            {"key": "loss/policy", "label": "policy"},
+            {"key": "loss/value", "label": "value"},
+            {"key": "loss/entropy", "label": "entropy"},
+            {"key": "perf/rollout", "label": "rollout", "unit": "s"},
+        ],
+        ["env/score", "env/max_depth", "env/episode_length", "loss/policy", "loss/entropy", "SPS"],
+    ),
 }
 for p, obj in specs.items():
     if not os.path.exists(p):
@@ -411,58 +437,163 @@ db = json.load(open(path)) if os.path.exists(path) else {"experiments": []}
 exps = db.setdefault("experiments", [])
 
 def save():
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(db, f, indent=2)
     os.replace(tmp, path)
 
+def parse_kv(items):
+    out = {}
+    for item in items or []:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            out[k.strip()] = v.strip()
+        elif item.strip():
+            out[item.strip()] = "1"
+    return out
+
 p = argparse.ArgumentParser(prog="puffertel exp")
 sp = p.add_subparsers(dest="cmd", required=True)
-a = sp.add_parser("add")
+
+a = sp.add_parser("add", help="Create or replace an experiment node")
 a.add_argument("id")
 a.add_argument("--env", required=True)
+a.add_argument("--title", default="")
 a.add_argument("--parent", default="")
 a.add_argument("--run", default="")
 a.add_argument("--hypothesis", default="")
-a.add_argument("--status", default="active")
-u = sp.add_parser("update")
+a.add_argument("--status", default="planned")
+a.add_argument("--budget", default="")
+a.add_argument("--metric", default="")
+a.add_argument("--set", dest="toggles", action="append", default=[], help="Config toggle key=val (repeatable)")
+a.add_argument("--tag", dest="tags", action="append", default=[], help="Tag (repeatable)")
+
+b = sp.add_parser("branch", help="Branch a new experiment from a parent, inheriting env and toggles")
+b.add_argument("id")
+b.add_argument("--from", dest="parent", required=True)
+b.add_argument("--title", default="")
+b.add_argument("--run", default="")
+b.add_argument("--hypothesis", default="")
+b.add_argument("--status", default="planned")
+b.add_argument("--budget", default="")
+b.add_argument("--metric", default="")
+b.add_argument("--set", dest="toggles", action="append", default=[], help="Override or add toggle key=val (repeatable)")
+b.add_argument("--tag", dest="tags", action="append", default=[])
+
+u = sp.add_parser("update", help="Update experiment status, linked run, toggles, result, or journal note")
 u.add_argument("id")
+u.add_argument("--title")
 u.add_argument("--status")
 u.add_argument("--run")
+u.add_argument("--hypothesis")
+u.add_argument("--budget")
+u.add_argument("--metric")
 u.add_argument("--result")
 u.add_argument("--note")
-l = sp.add_parser("list")
+u.add_argument("--set", dest="toggles", action="append", default=[])
+
+s_p = sp.add_parser("show", help="Show full experiment card")
+s_p.add_argument("id")
+
+d_p = sp.add_parser("delete", help="Delete an experiment node")
+d_p.add_argument("id")
+
+l = sp.add_parser("list", help="List experiments")
 l.add_argument("--env", default="")
-t = sp.add_parser("tree")
+
+t = sp.add_parser("tree", help="Print experiment DAG tree")
 t.add_argument("--env", default="")
+
 args = p.parse_args(sys.argv[2:])
 
 if args.cmd == "add":
     exps = [e for e in exps if e["id"] != args.id]
     exps.append({
-        "id": args.id, "env": args.env, "parent": args.parent,
-        "run": args.run, "hypothesis": args.hypothesis, "status": args.status,
-        "result": "", "notes": [], "updated_unix": int(time.time()),
+        "id": args.id,
+        "title": args.title or args.id,
+        "env": args.env,
+        "parent": args.parent,
+        "run": args.run,
+        "hypothesis": args.hypothesis,
+        "status": args.status,
+        "budget": args.budget,
+        "metric": args.metric,
+        "toggles": parse_kv(args.toggles),
+        "tags": args.tags,
+        "result": "",
+        "notes": [],
+        "updated_unix": int(time.time()),
     })
     db["experiments"] = exps
     save()
-    print(f"Added experiment {args.id} ({args.env})")
+    print(f"Added experiment {args.id} ({args.env}) [{args.status}]")
+elif args.cmd == "branch":
+    par = next((e for e in exps if e["id"] == args.parent), None)
+    if not par:
+        sys.exit(f"Parent experiment not found: {args.parent}")
+    merged_toggles = dict(par.get("toggles", {}))
+    overrides = parse_kv(args.toggles)
+    merged_toggles.update(overrides)
+    exps = [e for e in exps if e["id"] != args.id]
+    exps.append({
+        "id": args.id,
+        "title": args.title or args.id,
+        "env": par["env"],
+        "parent": par["id"],
+        "run": args.run,
+        "hypothesis": args.hypothesis,
+        "status": args.status,
+        "budget": args.budget or par.get("budget", ""),
+        "metric": args.metric or par.get("metric", ""),
+        "toggles": merged_toggles,
+        "diff": overrides,
+        "tags": list(dict.fromkeys(list(par.get("tags", [])) + list(args.tags))),
+        "result": "",
+        "notes": [],
+        "updated_unix": int(time.time()),
+    })
+    db["experiments"] = exps
+    save()
+    print(f"Branched {args.id} <- {par['id']} ({par['env']}) diff={overrides}")
 elif args.cmd == "update":
     hit = next((e for e in exps if e["id"] == args.id), None)
     if not hit:
         sys.exit(f"Experiment not found: {args.id}")
+    if args.title is not None: hit["title"] = args.title
     if args.status: hit["status"] = args.status
-    if args.run: hit["run"] = args.run
-    if args.result: hit["result"] = args.result
+    if args.run is not None: hit["run"] = args.run
+    if args.hypothesis is not None: hit["hypothesis"] = args.hypothesis
+    if args.budget is not None: hit["budget"] = args.budget
+    if args.metric is not None: hit["metric"] = args.metric
+    if args.result is not None: hit["result"] = args.result
     if args.note: hit.setdefault("notes", []).append(args.note)
+    if args.toggles:
+        kv = parse_kv(args.toggles)
+        hit.setdefault("toggles", {}).update(kv)
+        hit.setdefault("diff", {}).update(kv)
     hit["updated_unix"] = int(time.time())
     save()
     print(f"Updated {args.id} [{hit['status']}]")
+elif args.cmd == "show":
+    hit = next((e for e in exps if e["id"] == args.id), None)
+    if not hit:
+        sys.exit(f"Experiment not found: {args.id}")
+    print(json.dumps(hit, indent=2))
+elif args.cmd == "delete":
+    before = len(exps)
+    exps = [e for e in exps if e["id"] != args.id]
+    if len(exps) == before:
+        sys.exit(f"Experiment not found: {args.id}")
+    db["experiments"] = exps
+    save()
+    print(f"Deleted {args.id}")
 elif args.cmd == "list":
     for e in exps:
         if args.env and e["env"] != args.env: continue
         par = f" <- {e['parent']}" if e.get("parent") else ""
-        print(f"{e['id']:28s} [{e['status']:9s}] env={e['env']:10s} run={e.get('run','')}{par}")
+        togs = " ".join(f"{k}={v}" for k, v in (e.get("diff") or e.get("toggles") or {}).items())
+        print(f"{e['id']:24s} [{e['status']:9s}] env={e['env']:8s} {togs}{par}")
 elif args.cmd == "tree":
     rows = [e for e in exps if not args.env or e["env"] == args.env]
     by_par = {}
@@ -472,8 +603,10 @@ elif args.cmd == "tree":
         by_par.setdefault(par, []).append(e)
     def show(pid, ind=""):
         for e in by_par.get(pid, []):
+            togs = ", ".join(f"{k}={v}" for k, v in (e.get("diff") or e.get("toggles") or {}).items())
+            t_s = f" [{togs}]" if togs else ""
             res = f" -> {e['result']}" if e.get("result") else ""
-            print(f"{ind}{e['id']} [{e['status']}] ({e.get('run') or e['env']}){res}")
+            print(f"{ind}{e['id']} ({e['status']}){t_s}{res}")
             show(e["id"], ind + "  └─ ")
     show("")
 PY
@@ -508,6 +641,536 @@ PY
                 ;;
         esac
         ;;
+    query)
+        shift
+        python3 - "$url" "$@" <<'PY'
+import argparse, json, math, re, struct, sys, urllib.parse, urllib.request
+
+base_url = sys.argv[1]
+argv = sys.argv[2:]
+
+def fetch_bytes(path):
+    with urllib.request.urlopen(base_url + path, timeout=10) as r:
+        return r.read()
+
+def fetch_json(path):
+    return json.loads(fetch_bytes(path).decode("utf-8"))
+
+def parse_at_value(tok, x_axis):
+    s = tok.strip().lower()
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([a-z]*)", s)
+    if not m:
+        raise SystemExit(f"Invalid --at value: {tok!r}")
+    val = float(m.group(1))
+    unit = m.group(2)
+    if x_axis == "uptime":
+        mult = {"": 1.0, "s": 1.0, "m": 60.0, "min": 60.0, "h": 3600.0, "hr": 3600.0}.get(unit)
+        if mult is None:
+            raise SystemExit(f"Unknown uptime unit {unit!r} in {tok!r} (use s, m, h)")
+        return val * mult
+    mult = {"": 1.0, "k": 1e3, "m": 1e6, "b": 1e9, "g": 1e9}.get(unit)
+    if mult is None:
+        raise SystemExit(f"Unknown step unit {unit!r} in {tok!r} (use k, M, B)")
+    return val * mult
+
+def fmt_x(v, x_axis):
+    if x_axis == "uptime":
+        if v >= 3600:
+            return f"{v/3600:.2f}h"
+        if v >= 60:
+            return f"{v/60:.1f}m"
+        return f"{v:.0f}s"
+    if abs(v) >= 1e9:
+        return f"{v/1e9:.2f}B"
+    if abs(v) >= 1e6:
+        return f"{v/1e6:.1f}M"
+    if abs(v) >= 1e3:
+        return f"{v/1e3:.1f}K"
+    return f"{v:.0f}"
+
+def decode_pfs1_checked(raw):
+    # Canonical PFS1 wire schema (store.bend:24 & rune_ui/src/hub.rs:5):
+    #   header: b"PFS1" (4B), run_count (u32), reserved (8B)
+    #   per run: run_hash (u64), n (u32), reserved (4B),
+    #            n*f32 x, n*f32 min, n*f32 max, n*f32 mean
+    if len(raw) < 16 or raw[:4] != b"PFS1":
+        raise RuntimeError(f"Invalid PFS1 payload (len={len(raw)}, magic={raw[:4]!r})")
+    count = struct.unpack_from("<I", raw, 4)[0]
+    off = 16
+    out = {}
+    for _ in range(count):
+        if off + 16 > len(raw):
+            raise RuntimeError("Truncated PFS1 run header")
+        rhash = f"{struct.unpack_from('<Q', raw, off)[0]:016x}"
+        n = struct.unpack_from("<I", raw, off + 8)[0]
+        off += 16
+        if off + 16 * n > len(raw):
+            raise RuntimeError(f"Truncated PFS1 series for {rhash} (n={n})")
+        floats = struct.unpack_from(f"<{4*n}f", raw, off)
+        off += 16 * n
+        xs = floats[0:n]
+        mins = floats[n:2*n]
+        maxs = floats[2*n:3*n]
+        means = floats[3*n:4*n]
+        pts = []
+        for i in range(n):
+            x, lo, hi, mean = xs[i], mins[i], maxs[i], means[i]
+            if not (math.isfinite(x) and math.isfinite(lo) and math.isfinite(hi) and math.isfinite(mean)):
+                continue
+            tol = 1e-4 * max(1.0, abs(lo), abs(hi), abs(mean))
+            if lo > mean + tol or mean > hi + tol or lo > hi + tol:
+                raise RuntimeError(
+                    f"PFS1 column-order invariant violated for {rhash} at x={x}: "
+                    f"min={lo} mean={mean} max={hi}"
+                )
+            pts.append({"x": x, "min": lo, "mean": mean, "max": hi})
+        out[rhash] = pts
+    return out
+
+def resolve_runs(runs, specs):
+    picked = []
+    for sp in specs:
+        exact = [r for r in runs if r["run_hash"] == sp or r["run_id"] == sp]
+        if len(exact) == 1:
+            picked.append(exact[0])
+            continue
+        pref = [r for r in runs if r["run_hash"].startswith(sp) or sp in r["run_id"]]
+        if len(pref) == 1:
+            picked.append(pref[0])
+        elif len(pref) == 0:
+            raise SystemExit(f"Run not found: {sp!r}")
+        else:
+            choices = ", ".join(f"{r['run_id']} ({r['run_hash'][:8]})" for r in pref[:6])
+            raise SystemExit(f"Ambiguous run {sp!r}; matches: {choices}")
+    return picked
+
+if not argv or argv[0] in ("-h", "--help"):
+    print(
+        "Usage:\n"
+        "  puffertel query runs [--env ENV] [--json]\n"
+        "  puffertel query metrics <RUN> [--json]\n"
+        "  puffertel query verify\n"
+        "  puffertel query <METRIC> <RUN1> [RUN2 ...] [--x steps|uptime|epoch] [--buckets 120] [--at 1B,2B,4B] [--all] [--json]"
+    )
+    sys.exit(0)
+
+runs_data = fetch_json("/api/runs").get("runs", [])
+
+if argv[0] == "runs":
+    p = argparse.ArgumentParser(prog="puffertel query runs")
+    p.add_argument("--env", default="")
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv[1:])
+    rows = [r for r in runs_data if not a.env or r.get("env") == a.env]
+    rows.sort(key=lambda r: r.get("start_unix_ns", 0))
+    if a.json:
+        print(json.dumps({"runs": [
+            {
+                "run_hash": r["run_hash"], "run_id": r["run_id"], "env": r.get("env"),
+                "box": r.get("box"), "status": r.get("status"),
+                "steps": r.get("latest_steps"), "uptime_s": r.get("latest_uptime"),
+                "final_score": r.get("final_score"),
+            } for r in rows
+        ]}, indent=2))
+    else:
+        print(f"{'hash':8s}  {'env':9s}  {'status':7s}  {'steps':>8s}  {'score':>8s}  run_id")
+        for r in rows:
+            st = fmt_x(float(r.get("latest_steps") or 0), "steps")
+            sc = r.get("final_score")
+            sc_s = f"{sc:8.2f}" if isinstance(sc, (int, float)) else "       -"
+            print(f"{r['run_hash'][:8]:8s}  {str(r.get('env',''))[:9]:9s}  {str(r.get('status',''))[:7]:7s}  {st:>8s}  {sc_s}  {r['run_id']}")
+    sys.exit(0)
+
+if argv[0] == "metrics":
+    p = argparse.ArgumentParser(prog="puffertel query metrics")
+    p.add_argument("run")
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv[1:])
+    r = resolve_runs(runs_data, [a.run])[0]
+    keys = sorted(r.get("metrics") or [])
+    if a.json:
+        print(json.dumps({"run_hash": r["run_hash"], "run_id": r["run_id"], "metrics": keys}, indent=2))
+    else:
+        print(f"# {r['run_id']} ({r['run_hash'][:8]}) — {len(keys)} metrics")
+        for k in keys:
+            print(k)
+    sys.exit(0)
+
+if argv[0] == "verify":
+    checked_runs, checked_pts = 0, 0
+    for r in runs_data:
+        ms = r.get("metrics") or []
+        m = "env/score" if "env/score" in ms else (ms[0] if ms else None)
+        if not m:
+            continue
+        qs = urllib.parse.urlencode({"runs": r["run_hash"], "metric": m, "x": "steps", "buckets": 40})
+        dec = decode_pfs1_checked(fetch_bytes(f"/api/series?{qs}"))
+        pts = dec.get(r["run_hash"], [])
+        checked_runs += 1
+        checked_pts += len(pts)
+    print(f"OK: verified PFS1 [x, min, max, mean] invariant (min <= mean <= max) across {checked_runs} runs, {checked_pts} buckets.")
+    sys.exit(0)
+
+p = argparse.ArgumentParser(prog="puffertel query")
+p.add_argument("metric")
+p.add_argument("runs", nargs="+")
+p.add_argument("--x", choices=["steps", "uptime", "epoch"], default="steps")
+p.add_argument("--buckets", type=int, default=120)
+p.add_argument("--at", default="", help="Comma-separated x targets, e.g. 1B,2B,4B or 30m,60m,90m")
+p.add_argument("--all", action="store_true", help="Print all buckets instead of summary/targets")
+p.add_argument("--json", action="store_true")
+a = p.parse_args(argv)
+
+picked = resolve_runs(runs_data, a.runs)
+hashes = [r["run_hash"] for r in picked]
+qs = urllib.parse.urlencode({"runs": ",".join(hashes), "metric": a.metric, "x": a.x, "buckets": a.buckets})
+decoded = decode_pfs1_checked(fetch_bytes(f"/api/series?{qs}"))
+
+def nearest_within(pts, target):
+    if not pts:
+        return None
+    if target > pts[-1]["x"] * 1.05 + (1e8 if a.x == "steps" else 120.0):
+        return None
+    best = min(pts, key=lambda pt: abs(pt["x"] - target))
+    span = max(pts[-1]["x"] - pts[0]["x"], 1.0)
+    tol = max(span / max(a.buckets, 1) * 2.5, 0.06 * max(target, 1.0))
+    if abs(best["x"] - target) > tol:
+        return None
+    return best
+
+targets = [parse_at_value(t, a.x) for t in a.at.split(",") if t.strip()] if a.at else []
+
+if a.json:
+    out = {
+        "metric": a.metric,
+        "x_axis": a.x,
+        "pfs1_schema": ["x", "min", "max", "mean"],
+        "runs": [],
+    }
+    for r in picked:
+        pts = decoded.get(r["run_hash"], [])
+        entry = {
+            "run_hash": r["run_hash"],
+            "run_id": r["run_id"],
+            "env": r.get("env"),
+            "latest": pts[-1] if pts else None,
+        }
+        if targets:
+            entry["at"] = {t_raw.strip(): nearest_within(pts, tv) for t_raw, tv in zip(a.at.split(","), targets)}
+        else:
+            entry["points"] = pts
+        out["runs"].append(entry)
+    print(json.dumps(out, indent=2))
+    sys.exit(0)
+
+print(f"# metric={a.metric}  x={a.x}  (columns: mean [min..max]; PFS1 invariant min<=mean<=max verified)")
+if targets:
+    hdr = f"{a.x:>8s}" + "".join(f" | {r['run_id'][:24]:>24s}" for r in picked)
+    print(hdr)
+    print("-" * len(hdr))
+    for tok, tv in zip([t.strip() for t in a.at.split(",") if t.strip()], targets):
+        cols = []
+        for r in picked:
+            pt = nearest_within(decoded.get(r["run_hash"], []), tv)
+            if pt is None:
+                cols.append(f"{'-':>24s}")
+            else:
+                cols.append(f"{pt['mean']:7.2f} [{pt['min']:.1f}..{pt['max']:.1f}]".rjust(24))
+        print(f"{tok:>8s}" + "".join(f" | {c}" for c in cols))
+elif a.all or len(picked) == 1:
+    for r in picked:
+        pts = decoded.get(r["run_hash"], [])
+        print(f"\n== {r['run_id']} ({r['run_hash'][:8]}, n={len(pts)}) ==")
+        print(f"{a.x:>9s}  {'mean':>9s}  {'min':>9s}  {'max':>9s}")
+        step = 1 if a.all or len(pts) <= 16 else max(1, len(pts) // 12)
+        idxs = list(range(0, len(pts), step))
+        if pts and idxs[-1] != len(pts) - 1:
+            idxs.append(len(pts) - 1)
+        for i in idxs:
+            pt = pts[i]
+            print(f"{fmt_x(pt['x'], a.x):>9s}  {pt['mean']:9.3f}  {pt['min']:9.3f}  {pt['max']:9.3f}")
+else:
+    print(f"{'run_id':28s}  {'latest_x':>9s}  {'mean':>9s}  {'min':>9s}  {'max':>9s}  {'peak_mean':>9s}")
+    for r in picked:
+        pts = decoded.get(r["run_hash"], [])
+        if not pts:
+            print(f"{r['run_id'][:28]:28s}  {'-':>9s}  {'-':>9s}  {'-':>9s}  {'-':>9s}  {'-':>9s}")
+            continue
+        last = pts[-1]
+        pk = max(pts, key=lambda pt: pt["mean"])
+        print(f"{r['run_id'][:28]:28s}  {fmt_x(last['x'], a.x):>9s}  {last['mean']:9.3f}  {last['min']:9.3f}  {last['max']:9.3f}  {pk['mean']:9.3f}")
+PY
+        ;;
+    config)
+        shift
+        python3 - "$url" "$token" "$@" <<'PY'
+import json, os, re, sys, urllib.request, urllib.error
+
+url, token, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
+TRANSIENT_KEYS = {"base.result_fd", "base.gpu_offset"}
+SECTION_ORDER = ["base", "vec", "selfplay", "env", "policy", "train"]
+
+def fetch_runs():
+    req = urllib.request.Request(f"{url}/api/runs")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode()).get("runs", [])
+    except Exception as e:
+        sys.exit(f"puffertel config: cannot reach hub at {url}: {e}")
+
+def parse_ini(path):
+    cfg = {}
+    sec = None
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or line.startswith(";"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                sec = line[1:-1].strip()
+                continue
+            if "=" in line and sec is not None:
+                k, v = line.split("=", 1)
+                k = k.strip()
+                # strip inline comments outside quotes
+                v = v.strip()
+                if v and v[0] not in ("'", '"'):
+                    v = re.split(r"\s+[#;]", v, maxsplit=1)[0].strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                cfg[f"{sec}.{k}"] = v
+    return cfg
+
+def resolve_source(spec):
+    if os.path.isfile(spec):
+        return parse_ini(spec), f"file:{os.path.abspath(spec)}", None
+    runs = fetch_runs()
+    exact_hash = [r for r in runs if r.get("run_hash") == spec]
+    pref_hash = [r for r in runs if r.get("run_hash", "").startswith(spec)]
+    exact_id = [r for r in runs if r.get("run_id") == spec]
+    sub_id = [r for r in runs if spec in (r.get("run_id") or "")]
+    matches = exact_hash or (pref_hash if len(pref_hash) == 1 else []) or exact_id or (sub_id if len(sub_id) == 1 else [])
+    if not matches:
+        cands = pref_hash or sub_id
+        if cands:
+            names = ", ".join(f"{r['run_hash'][:8]}:{r['run_id']}" for r in cands[:8])
+            sys.exit(f"puffertel config: ambiguous run '{spec}'; matches: {names}")
+        sys.exit(f"puffertel config: cannot find file or Observatory run '{spec}'")
+    matches.sort(key=lambda r: r.get("start_unix_ns", 0))
+    r = matches[-1]
+    cfg = {k: str(v) for k, v in (r.get("cfg") or {}).items()}
+    if not cfg:
+        sys.exit(f"puffertel config: run '{r['run_id']}' ({r['run_hash'][:8]}) has empty cfg in Observatory")
+    return cfg, f"run:{r['run_id']} ({r['run_hash'][:8]})", r
+
+def split_key(fk):
+    if "." not in fk:
+        sys.exit(f"puffertel config: key '{fk}' must be section.key")
+    # sweep.* keys keep sweep.<sec>.<param> as section, last token as key
+    if fk.startswith("sweep.") and fk.count(".") >= 2:
+        sec, k = fk.rsplit(".", 1)
+        return sec, k
+    sec, k = fk.split(".", 1)
+    return sec, k
+
+def norm_val(v):
+    s = str(v).strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        s = s[1:-1]
+    try:
+        fv = float(s)
+        if fv == int(fv) and ("." not in s and "e" not in s.lower()):
+            return str(int(fv))
+        return f"{fv:.12g}"
+    except Exception:
+        return s
+
+def fmt_ini_val(v):
+    s = str(v)
+    if s == "" or any(ch.isspace() for ch in s):
+        return f"'{s}'"
+    return s
+
+def usage():
+    print(
+        "Usage:\n"
+        "  puffertel config show <run_or_ini> [--section SEC] [--json]\n"
+        "  puffertel config diff <parent_run_or_ini> <child_run_or_ini> [--include-sweep]\n"
+        "  puffertel config derive <parent_run_or_ini> <out.ini> [--run-id ID] [--set sec.key=val ...] [--unset sec.key ...] [--keep-sweep] [--default-ini PATH] [--allow-new]"
+    )
+
+if not argv or argv[0] in ("-h", "--help"):
+    usage()
+    sys.exit(0)
+
+sub, rest = argv[0], argv[1:]
+
+if sub == "show":
+    if not rest:
+        sys.exit("Usage: puffertel config show <run_or_ini> [--section SEC] [--json]")
+    src = rest[0]
+    sec_filter = None
+    as_json = False
+    i = 1
+    while i < len(rest):
+        if rest[i] == "--section" and i + 1 < len(rest):
+            sec_filter = rest[i + 1]; i += 2
+        elif rest[i] == "--json":
+            as_json = True; i += 1
+        else:
+            sys.exit(f"Unknown arg: {rest[i]}")
+    cfg, label, _ = resolve_source(src)
+    if sec_filter:
+        cfg = {k: v for k, v in cfg.items() if split_key(k)[0] == sec_filter}
+    if as_json:
+        print(json.dumps({"source": label, "cfg": cfg}, indent=2, sort_keys=True))
+    else:
+        print(f"# source: {label} ({len(cfg)} keys)")
+        for k in sorted(cfg):
+            print(f"{k} = {cfg[k]}")
+
+elif sub == "diff":
+    if len(rest) < 2:
+        sys.exit("Usage: puffertel config diff <parent_run_or_ini> <child_run_or_ini> [--include-sweep]")
+    a_spec, b_spec = rest[0], rest[1]
+    inc_sweep = "--include-sweep" in rest[2:]
+    ca, la, _ = resolve_source(a_spec)
+    cb, lb, _ = resolve_source(b_spec)
+    keys = sorted(set(ca) | set(cb))
+    diffs = []
+    same = 0
+    for k in keys:
+        if k in TRANSIENT_KEYS:
+            continue
+        if not inc_sweep and k.startswith("sweep."):
+            continue
+        va = ca.get(k)
+        vb = cb.get(k)
+        if va is None or vb is None:
+            diffs.append((k, va if va is not None else "<MISSING>", vb if vb is not None else "<MISSING>"))
+        elif norm_val(va) != norm_val(vb):
+            diffs.append((k, va, vb))
+        else:
+            same += 1
+    print(f"# diff: {la}  -->  {lb}")
+    print(f"# identical={same}  changed_or_missing={len(diffs)}")
+    if not diffs:
+        print("  (zero differences)")
+    else:
+        w = max(len(d[0]) for d in diffs)
+        print(f"  {'KEY':<{w}}  {'PARENT':<26}  CHILD")
+        print(f"  {'-'*w}  {'-'*26}  {'-'*26}")
+        for k, va, vb in diffs:
+            print(f"  {k:<{w}}  {str(va):<26}  {vb}")
+
+elif sub == "derive":
+    if len(rest) < 2:
+        sys.exit("Usage: puffertel config derive <parent_run_or_ini> <out.ini> [--run-id ID] [--set sec.key=val ...] [--unset sec.key ...] [--keep-sweep] [--default-ini PATH] [--allow-new]")
+    src, out_path = rest[0], rest[1]
+    sets = []
+    unsets = []
+    run_id = None
+    keep_sweep = False
+    allow_new = False
+    default_ini = None
+    i = 2
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--set" and i + 1 < len(rest):
+            kv = rest[i + 1]
+            if "=" not in kv:
+                sys.exit(f"--set expects section.key=val, got '{kv}'")
+            k, v = kv.split("=", 1)
+            sets.append((k.strip(), v.strip()))
+            i += 2
+        elif tok == "--unset" and i + 1 < len(rest):
+            unsets.append(rest[i + 1].strip())
+            i += 2
+        elif tok == "--run-id" and i + 1 < len(rest):
+            run_id = rest[i + 1].strip()
+            i += 2
+        elif tok == "--default-ini" and i + 1 < len(rest):
+            default_ini = rest[i + 1].strip()
+            i += 2
+        elif tok == "--keep-sweep":
+            keep_sweep = True; i += 1
+        elif tok == "--allow-new":
+            allow_new = True; i += 1
+        else:
+            sys.exit(f"Unknown arg: {tok}")
+
+    parent_cfg, label, _ = resolve_source(src)
+    known_keys = set(parent_cfg.keys())
+    if default_ini is None:
+        cand = os.path.join(os.path.dirname(os.path.abspath(out_path)), "default.ini")
+        if os.path.isfile(cand):
+            default_ini = cand
+    if default_ini and os.path.isfile(default_ini):
+        known_keys |= set(parse_ini(default_ini).keys())
+
+    # Start with exact copy of parent, stripping transient keys (and sweep.* unless --keep-sweep)
+    child = {}
+    for k, v in parent_cfg.items():
+        if k in TRANSIENT_KEYS:
+            continue
+        if not keep_sweep and k.startswith("sweep."):
+            continue
+        child[k] = v
+
+    if run_id is not None:
+        sets.append(("base.run_id", run_id))
+
+    changes = []
+    for k, v in sets:
+        split_key(k)
+        if not allow_new and k not in known_keys:
+            sys.exit(
+                f"puffertel config derive: UNKNOWN KEY '{k}' (not in parent or {default_ini or 'default.ini'}). "
+                f"Check spelling or pass --allow-new."
+            )
+        old = child.get(k, "<NEW>")
+        child[k] = v
+        if old == "<NEW>" or norm_val(old) != norm_val(v):
+            changes.append((k, old, v))
+
+    for k in unsets:
+        if k in child:
+            changes.append((k, child.pop(k), "<REMOVED>"))
+
+    # Group by section in canonical order
+    by_sec = {}
+    for fk, v in child.items():
+        sec, k = split_key(fk)
+        by_sec.setdefault(sec, []).append((k, v))
+    secs = [s for s in SECTION_ORDER if s in by_sec] + sorted(s for s in by_sec if s not in SECTION_ORDER)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(f"# Derived deterministically via `puffertel config derive`\n")
+        f.write(f"# derived_from: {label}\n")
+        if changes:
+            f.write("# overrides: " + ", ".join(f"{k}={v}" for k, _, v in changes) + "\n")
+        for sec in secs:
+            f.write(f"\n[{sec}]\n")
+            for k, v in by_sec[sec]:
+                f.write(f"{k} = {fmt_ini_val(v)}\n")
+
+    preserved = len(child) - sum(1 for _, old, new in changes if new != "<REMOVED>")
+    print(f"Wrote {out_path}")
+    print(f"  parent:    {label}")
+    print(f"  preserved: {preserved} keys unchanged")
+    print(f"  changed:   {len(changes)} keys")
+    if changes:
+        w = max(len(c[0]) for c in changes)
+        for k, old, new in changes:
+            print(f"    {k:<{w}} : {old}  ->  {new}")
+else:
+    usage()
+    sys.exit(1)
+PY
+        ;;
     token)
         printf 'Admin token %s\nRead link %s/auth/login?token=%s\n' "$token" "$url" "$read"
         ;;
@@ -530,7 +1193,7 @@ PY
         exec "$bin" "$@"
         ;;
     *)
-        echo "puffertel start|stop|status|logs|demo|clear-demo|delete-run|gui|rune|build-win|web|boxes|view|exp|report|token|share"
+        echo "puffertel start|stop|status|logs|demo|clear-demo|delete-run|gui|rune|build-win|web|boxes|view|exp|report|query|config|token|share"
         echo "puffertel add-box NAME USER@HOST PORT /REMOTE/PUF [KEY] | remove-box NAME"
         echo "puffertel --agent HUB_URL --box NAME --puf-dir DIR --admin-token TOKEN"
         ;;

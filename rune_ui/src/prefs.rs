@@ -25,7 +25,9 @@ pub struct Prefs {
     pub metric: Option<String>,
     pub x: Option<String>,
     pub baseline: Option<String>,
-    pub curves_grid: Option<bool>,
+    pub cumulative_lineage: Option<bool>,
+    pub invert_zoom: Option<bool>,
+    pub invert_pan: Option<bool>,
     pub metric_order: Vec<String>,
 }
 
@@ -110,7 +112,9 @@ pub fn load() -> Prefs {
         metric: v["metric"].as_str().map(String::from),
         x: v["x"].as_str().map(String::from),
         baseline: v["baseline"].as_str().filter(|s| !s.is_empty()).map(String::from),
-        curves_grid: v["curves_grid"].as_bool(),
+        cumulative_lineage: v["cumulative_lineage"].as_bool(),
+        invert_zoom: v["invert_zoom"].as_bool(),
+        invert_pan: v["invert_pan"].as_bool(),
         metric_order: v["metric_order"]
             .as_array()
             .into_iter()
@@ -153,10 +157,12 @@ pub fn save(s: &super::State) {
         "ema": s.ema,
         "grouped": s.grouped,
         "bands": s.bands,
-        "metric": s.metric,
+        "metric": s.preferred_metric,
         "x": s.x,
         "baseline": s.baseline.as_deref().unwrap_or(""),
-        "curves_grid": s.curves_grid,
+        "cumulative_lineage": s.cumulative_lineage,
+        "invert_zoom": s.invert_zoom,
+        "invert_pan": s.invert_pan,
     });
     let tmp = p.with_extension("json.tmp");
     if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {

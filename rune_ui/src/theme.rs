@@ -1,6 +1,46 @@
 use super::*;
 use rune_kit::{Kit, Select, SelectAppearance};
 
+/// Global wheel zoom steps (+1 = zoom in, -1 = zoom out), respecting global `invert_zoom`.
+pub fn wheel_zoom_steps(s: &State, ev: &rune::WheelEvent) -> f32 {
+    let raw = ev
+        .ticks
+        .filter(|t| *t != 0.0)
+        .unwrap_or(ev.dy / 40.0)
+        .clamp(-4.0, 4.0);
+    if s.invert_zoom { -raw } else { raw }
+}
+
+/// Global horizontal pan delta in points (+ = move content right / viewport left),
+/// respecting global `invert_pan`. Handles both tilt-wheel (`ev.dx`) and `Shift+wheel`.
+pub fn wheel_hpan_px(s: &State, ev: &rune::WheelEvent) -> Option<f32> {
+    let raw = if ev.dx.abs() > ev.dy.abs() && ev.dx != 0.0 {
+        Some(ev.dx)
+    } else if ev.mods.shift && ev.dy != 0.0 {
+        Some(ev.dy)
+    } else {
+        None
+    }?;
+    Some(if s.invert_pan { -raw } else { raw })
+}
+
+pub fn pill(label_txt: &str, w: f32, active: bool) -> El {
+    el().size(w, 24.)
+        .radius(4.)
+        .fill(c(if active { 0x1D3347 } else { RAISED }))
+        .border(1., c(if active { 0x375570 } else { EDGE }))
+        .hover_fill(c(HIGHEST))
+        .center()
+        .role("button")
+        .label(label_txt.to_owned())
+        .focusable(true)
+        .child(mono(
+            label_txt,
+            11.5,
+            if active { PRIMARY } else { MUTED },
+        ))
+}
+
 pub fn kit() -> &'static Kit {
     static KIT: std::sync::OnceLock<Kit> = std::sync::OnceLock::new();
     KIT.get_or_init(|| {
@@ -8,32 +48,32 @@ pub fn kit() -> &'static Kit {
         let p = &mut k.c;
         p.page = c(BG);
         p.bg_base = c(PANEL);
-        p.bg_deep = c(BG);
+        p.bg_deep = c(SURFACE_LOWEST);
         p.layer_01 = c(PANEL);
         p.layer_02 = c(RAISED);
         p.layer_03 = c(EDGE);
         p.bg_button_neutral = c(RAISED);
-        p.bg_accent = c(0xbac8dc);
-        p.bg_contrast = c(0xbac8dc);
-        p.text_contrast = c(BG);
+        p.bg_accent = c(PRIMARY);
+        p.bg_contrast = c(PRIMARY);
+        p.text_contrast = c(0x24435D);
         p.std_text = c(WHITE);
-        p.text_accent = c(0xbac8dc);
+        p.text_accent = c(PRIMARY);
         p.text_base = c(WHITE);
         p.text_strong = c(WHITE);
         p.text_muted = c(MUTED);
         p.text_weak = c(MUTED);
-        p.icon_accent = c(0xbac8dc);
+        p.icon_accent = c(PRIMARY);
         p.border_base = c(EDGE);
         p.border_muted = c(EDGE);
         p.border_weak = c(EDGE);
-        p.border_focus = c(0xbac8dc);
-        p.border_active = c(0xbac8dc);
+        p.border_focus = c(PRIMARY);
+        p.border_active = c(PRIMARY);
         p.surface_base = c(PANEL);
         p.surface_weak = c(BG);
         p.surface_raised = c(RAISED);
         p.surface_raised_base = c(RAISED);
-        p.surface_hover = c(EDGE);
-        p.surface_float = c(RAISED);
+        p.surface_hover = c(HIGHEST);
+        p.surface_float = c(ELEVATED);
         k
     })
 }

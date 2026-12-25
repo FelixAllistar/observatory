@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "9f010203077eaff33fc4ca4978aa95c0bf7f22d2", default-features = false, features = ["embedded-fonts","autohint","x11","tooling","text-edit","web-browser","wgsl-compiler","png","cpu-boot"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "9f010203077eaff33fc4ca4978aa95c0bf7f22d2", default-features = false, features = ["embedded-fonts","autohint","x11","tooling","text-edit","web-browser","wgsl-compiler","png","cpu-boot","retained-paint","partial-damage"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "9f010203077eaff33fc4ca4978aa95c0bf7f22d2", default-features = false, features = ["table"] }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "9f010203077eaff33fc4ca4978aa95c0bf7f22d2" }
 serde_json = "1"
@@ -16,4 +16,7 @@ js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Window","Request","RequestInit","Headers","Response","Location","Document","HtmlAnchorElement","Blob","Url"] }
 
 [profile.release]
-opt-level = 1
+opt-level = 2
+
+[profile.release.package.puffertel-rune]
+opt-level = 3

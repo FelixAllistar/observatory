@@ -362,6 +362,25 @@ impl Hub {
         self.send("/api/boxes/remove", Some(&body.to_string())).await?;
         Ok(())
     }
+    pub async fn update_experiment(
+        &self,
+        id: String,
+        hypothesis: String,
+        result: String,
+        status: String,
+        note: String,
+    ) -> Result<()> {
+        let body = serde_json::json!({
+            "id": id,
+            "hypothesis": hypothesis,
+            "result": result,
+            "status": status,
+            "note": note,
+        });
+        self.send("/api/experiments/update", Some(&body.to_string()))
+            .await?;
+        Ok(())
+    }
     async fn json(&self, path: &str) -> Result<Value> {
         serde_json::from_slice(&self.get(path).await?).map_err(|e| e.to_string())
     }
@@ -398,7 +417,7 @@ impl Hub {
             self.json(&vpath)
                 .await
                 .ok()
-                .filter(|v| v["root"].is_object())
+                .filter(|v| v["root"].is_object() || v["pages"].is_object())
         } else {
             None
         };
@@ -407,6 +426,7 @@ impl Hub {
     pub async fn load(
         &self,
         tab: usize,
+        active_env: Option<String>,
         x: String,
         mut metric: String,
         axes: [String; 4],
@@ -416,17 +436,24 @@ impl Hub {
         previous: Option<std::sync::Arc<[u8]>>,
     ) -> Result<Option<Data>> {
         // /runs is itself authenticated (401). Its descriptions include point
-        // counts, latest axes and statuses. Only poll with identical UI inputs.
+        // counts, latest axes, live scores, and statuses.
         let bytes = self.get("/api/runs").await?;
         if previous.as_deref() == Some(&bytes) {
             return Ok(None);
         }
         let mut response: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let mut runs = std::mem::take(response["runs"].as_array_mut().ok_or("Invalid runs")?);
-        // Unix ingestion assigns a transport name per connection, even on the same box.
-        // For runs that never sent RUN_END, only demote on initial load if > 1h behind wall
-        // clock (PufferLib uptime pauses during evals/checkpoints), and let State's live
-        // progress tracker refine active vs stopped on every subsequent poll.
+        let box_resp = self.json("/api/boxes").await.ok();
+        let boxes_known = box_resp.is_some();
+        let box_list = box_resp
+            .and_then(|v| v["boxes"].as_array().cloned())
+            .unwrap_or_default();
+        let configured_boxes: BTreeSet<&str> = box_list
+            .iter()
+            .filter_map(|b| b["name"].as_str())
+            .collect();
+        // Demote un-ended runs immediately if their remote box was removed from boxes.conf,
+        // or if wall-clock gap > 10m (State::seen_progress promotes live ticking runs back to running).
         let now = now_unix_secs();
         for run in &mut runs {
             if field(run, "box").starts_with("unix-") {
@@ -434,13 +461,18 @@ impl Hub {
                 run["box"] = serde_json::json!(if b.is_empty() { "local" } else { b });
             }
             if run["status"] == "running" {
+                let bx = field(run, "box");
+                let remote_gone = boxes_known
+                    && !bx.is_empty()
+                    && bx != "local"
+                    && !configured_boxes.contains(bx);
                 let start_ns = run["start_unix_ns"].as_u64().unwrap_or(0);
                 let uptime = run["latest_uptime"].as_f64().unwrap_or(0.0);
-                if start_ns > 0 && now > 0.0 {
-                    let last_active = (start_ns as f64 / 1e9) + uptime;
-                    if now - last_active > 3600.0 {
-                        run["status"] = serde_json::json!("stopped");
-                    }
+                let stale = start_ns > 0
+                    && now > 0.0
+                    && (now - ((start_ns as f64 / 1e9) + uptime) > 600.0);
+                if remote_gone || stale {
+                    run["status"] = serde_json::json!("stopped");
                 }
             }
         }
@@ -464,12 +496,6 @@ impl Hub {
                 })
                 .then_with(|| id(a).cmp(id(b)))
         });
-        let box_list = self
-            .json("/api/boxes")
-            .await
-            .ok()
-            .and_then(|v| v["boxes"].as_array().cloned())
-            .unwrap_or_default();
         let boxes = if !box_list.is_empty() {
             box_list.len()
         } else {
@@ -479,56 +505,83 @@ impl Hub {
                 .collect::<BTreeSet<_>>()
                 .len()
         };
-        let keys = runs.iter().flat_map(metrics).collect::<BTreeSet<_>>();
+        let scope = active_env.as_deref();
+        let keys = runs
+            .iter()
+            .filter(|r| scope.is_none_or(|e| field(r, "env") == e))
+            .flat_map(metrics)
+            .collect::<BTreeSet<_>>();
         if !keys.contains(metric.as_str())
-            && let Some(k) = keys.get("score").or_else(|| keys.first())
+            && let Some(k) = keys
+                .get("env/score")
+                .or_else(|| keys.get("score"))
+                .or_else(|| keys.first())
         {
             metric = k.to_string()
         }
         let mut data = Data::default();
         if let Some(r) = runs
             .iter()
-            .find(|r| id(r) == focus && selection.visible(r))
+            .find(|r| id(r) == focus && selection.visible_in(r, scope))
+            .or_else(|| {
+                runs.iter()
+                    .filter(|r| {
+                        selection.visible_in(r, scope)
+                            && !selection.excluded.contains(id(r))
+                            && r["status"] == "running"
+                            && r["latest_steps"].as_u64().unwrap_or(0) > 0
+                    })
+                    .max_by_key(|r| r["latest_steps"].as_u64().unwrap_or(0))
+            })
+            .or_else(|| {
+                runs.iter()
+                    .filter(|r| {
+                        selection.visible_in(r, scope)
+                            && r["status"] == "running"
+                            && r["latest_steps"].as_u64().unwrap_or(0) > 0
+                    })
+                    .max_by_key(|r| r["latest_steps"].as_u64().unwrap_or(0))
+            })
             .or_else(|| {
                 runs.iter().find(|r| {
-                    selection.visible(r)
+                    selection.visible_in(r, scope)
                         && !selection.excluded.contains(id(r))
                         && r["status"] == "running"
                 })
             })
             .or_else(|| {
                 runs.iter()
-                    .find(|r| selection.visible(r) && r["status"] == "running")
+                    .find(|r| selection.visible_in(r, scope) && r["status"] == "running")
             })
             .or_else(|| {
                 runs.iter()
-                    .find(|r| selection.visible(r) && r["has_eval"] == true)
+                    .find(|r| selection.visible_in(r, scope) && r["has_eval"] == true)
             })
-            .or_else(|| runs.iter().find(|r| selection.visible(r)))
+            .or_else(|| {
+                runs.iter()
+                    .find(|r| selection.visible_in(r, scope) && r["latest_steps"].as_u64().unwrap_or(0) > 0)
+            })
+            .or_else(|| runs.iter().find(|r| selection.visible_in(r, scope)))
         {
             let hash = id(r);
             let run_id = field(r, "run_id");
             let env_name = field(r, "env");
             data.focus = hash.into();
-            if tab <= 1 {
-                let vpath = format!(
-                    "/api/view?env={}&run={}&hash={}",
-                    encode(env_name),
-                    encode(run_id),
-                    encode(hash)
-                );
-                if let Ok(v) = self.json(&vpath).await {
-                    if v["root"].is_object() {
-                        data.view_spec = Some(v);
-                    }
+            let vpath = format!(
+                "/api/view?env={}&run={}&hash={}",
+                encode(env_name),
+                encode(run_id),
+                encode(hash)
+            );
+            if let Ok(v) = self.json(&vpath).await {
+                if v["root"].is_object() || v["pages"].is_object() {
+                    data.view_spec = Some(v);
                 }
             }
-            if tab == 0 {
-                if let Ok(v) = self.json("/api/experiments").await {
-                    data.experiments = v["experiments"].as_array().cloned().unwrap_or_default();
-                }
+            if let Ok(v) = self.json("/api/experiments").await {
+                data.experiments = v["experiments"].as_array().cloned().unwrap_or_default();
             }
-            if tab == 3 {
+            if tab == 4 {
                 data.frame = self.get(&format!("/api/eval/latest?run={hash}")).await?;
                 let rpath = format!(
                     "/api/report?run={}&hash={}",
@@ -547,10 +600,19 @@ impl Hub {
                         .unwrap_or_default();
                 }
             }
+        } else {
+            if let Ok(v) = self.json("/api/experiments").await {
+                data.experiments = v["experiments"].as_array().cloned().unwrap_or_default();
+            }
         }
-        let selected: Vec<_> = runs
+        let visible_env: Vec<_> = runs
             .iter()
-            .filter(|r| selection.visible(r) && !selection.excluded.contains(id(r)))
+            .filter(|r| selection.visible_in(r, scope))
+            .collect();
+        let selected: Vec<_> = visible_env
+            .iter()
+            .copied()
+            .filter(|r| !selection.excluded.contains(id(r)))
             .collect();
         let mut jobs = vec![];
         let mut series = BTreeMap::new();
@@ -561,17 +623,16 @@ impl Hub {
         };
         let mut missing = runs
             .iter()
-            .filter(|r| metrics(r).any(|k| k == score_key))
+            .filter(|r| r["latest_score"].is_null() && metrics(r).any(|k| k == score_key))
             .map(id)
             .collect::<BTreeSet<_>>();
-        // Fetch full metric wall for focused run on Inspect, and for active runs on Overview
-        // (Blood hub serves /api/run_series in ~8ms per run!).
+        // Fetch full metric wall for focused run on Inspect/Curves, and for active runs on Home/Overview
         let mut wall_runs: Vec<String> = Vec::new();
-        if tab == 1 && !data.focus.is_empty() {
+        if (tab == 1 || tab == 2) && !data.focus.is_empty() {
             wall_runs.push(data.focus.clone());
-        } else if tab == 0 {
-            for r in &runs {
-                if r["status"] == "running" && selection.visible(r) && wall_runs.len() < 8 {
+        } else if tab == 0 || scope.is_none() {
+            for r in &visible_env {
+                if r["status"] == "running" && wall_runs.len() < 8 {
                     wall_runs.push(id(r).to_owned());
                 }
             }
@@ -590,19 +651,19 @@ impl Hub {
         }
         let grid_set: BTreeSet<&str> = grid_metrics.iter().map(String::as_str).collect();
         for &key in &keys {
-            let hero = tab == 1 && key == metric;
-            let in_grid = tab == 1 && grid_set.contains(key);
-            let ov_score = tab == 0 && key == score_key;
-            let axis = tab == 2 && axes.iter().any(|a| a == key) && key != score_key;
+            let hero = tab == 1 && scope.is_some() && key == metric;
+            let in_grid = tab == 2 && scope.is_some() && grid_set.contains(key);
+            let ov_score = (tab == 0 || scope.is_none()) && key == score_key;
+            let axis = tab == 3 && scope.is_some() && axes.iter().any(|a| a == key) && key != score_key;
             let (hashes, buckets) = if hero {
                 (selected.iter().map(|r| id(r)).collect(), 512)
             } else if in_grid {
                 (selected.iter().map(|r| id(r)).collect(), 256)
             } else if ov_score {
-                (overview_hashes(&selected, &data.focus), 128)
+                (overview_hashes(&visible_env, &data.focus), 96)
             } else if axis {
-                (selected.iter().map(|r| id(r)).collect(), 256)
-            } else if tab <= 1 && !wall_map.is_empty() {
+                (visible_env.iter().map(|r| id(r)).collect(), 64)
+            } else if (tab <= 2 || scope.is_none()) && !wall_map.is_empty() {
                 series.entry(key.to_owned()).or_default();
                 continue;
             } else {
@@ -630,18 +691,19 @@ impl Hub {
                         data.scores.entry(wh.clone()).or_insert(last[3]);
                     }
                 }
-                let is_hi_res = tab == 1 && (k == metric || grid_set.contains(k.as_str()));
+                let is_hi_res = (tab == 1 && k == metric) || (tab == 2 && grid_set.contains(k.as_str()));
                 if !is_hi_res {
                     series.entry(k).or_default().insert(wh.clone(), samples);
                 }
             }
         }
         // Do not mix sidebar-only fallback lines into the plotted selection.
+        // scores_only only needs the latest bucket, not 256 buckets per run.
         if !missing.is_empty() {
             jobs.push(Request {
                 key: score_key,
                 hashes: missing.into_iter().collect(),
-                buckets: 256,
+                buckets: 2,
                 scores_only: true,
             });
         }

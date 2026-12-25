@@ -2,103 +2,151 @@ use super::*;
 use serde_json::{Value, json};
 
 pub fn default_spec(env: &str) -> Value {
-    match env {
-        "craftax" => json!({
-            "schemaVersion": 1,
-            "name": "Craftax",
-            "scope": "builtin:craftax",
-            "root": {
+    let kpis = match env {
+        "craftax" => json!([
+            { "key": "env/achievement_rate", "label": "ach" },
+            { "key": "env/episode_length", "label": "ep_len" },
+            { "key": "env/floor_5_troll_mines", "label": "F5" },
+            { "key": "env/floor_6_fire_realm", "label": "F6" },
+            { "key": "loss/policy", "label": "policy" },
+            { "key": "loss/value", "label": "value" },
+            { "key": "loss/entropy", "label": "entropy" },
+            { "key": "perf/rollout", "label": "rollout", "unit": "s" }
+        ]),
+        "nethack" => json!([
+            { "key": "env/max_depth", "label": "depth" },
+            { "key": "env/episode_length", "label": "turns" },
+            { "key": "env/episode_return", "label": "return" },
+            { "key": "env/buys", "label": "buys" },
+            { "key": "loss/policy", "label": "policy" },
+            { "key": "loss/value", "label": "value" },
+            { "key": "loss/entropy", "label": "entropy" },
+            { "key": "perf/rollout", "label": "rollout", "unit": "s" }
+        ]),
+        _ => json!([
+            { "key": "env/episode_return", "label": "return" },
+            { "key": "env/episode_length", "label": "ep_len" },
+            { "key": "loss/policy", "label": "policy" },
+            { "key": "loss/value", "label": "value" },
+            { "key": "loss/entropy", "label": "entropy" },
+            { "key": "perf/rollout", "label": "rollout", "unit": "s" }
+        ]),
+    };
+
+    json!({
+        "schemaVersion": 2,
+        "name": if env.is_empty() { "Global" } else { env },
+        "scope": if env.is_empty() { "builtin:global".to_owned() } else { format!("builtin:{env}") },
+        "sidebar_metric": "env/score",
+        "pages": {
+            "home": {
                 "type": "col",
                 "children": [
-                    { "type": "vitals", "height": 40.0 },
-                    { "type": "hero_chart", "weight": 0.44 },
-                    {
-                        "type": "metric_group",
-                        "title": "Key Metrics",
-                        "height": 48.0,
-                        "cols": 8,
-                        "metrics": [
-                            { "key": "env/achievement_rate", "label": "ach" },
-                            { "key": "env/episode_length", "label": "ep_len" },
-                            { "key": "env/floor_5_troll_mines", "label": "F5" },
-                            { "key": "env/floor_6_fire_realm", "label": "F6" },
-                            { "key": "loss/policy", "label": "policy" },
-                            { "key": "loss/value", "label": "value" },
-                            { "key": "loss/entropy", "label": "entropy" },
-                            { "key": "perf/rollout", "label": "rollout", "unit": "s" }
-                        ]
-                    },
-                    { "type": "metric_wall", "weight": 0.56 }
+                    { "type": "env_strip", "height": "auto" },
+                    { "type": "active_fleet", "height": "auto" },
+                    { "type": "experiment_dag", "weight": 1.0 }
                 ]
-            }
-        }),
-        "nethack" => json!({
-            "schemaVersion": 1,
-            "name": "NetHack",
-            "scope": "builtin:nethack",
-            "root": {
+            },
+            "overview": {
                 "type": "col",
                 "children": [
-                    { "type": "vitals", "height": 40.0 },
-                    { "type": "hero_chart", "weight": 0.44 },
-                    {
-                        "type": "metric_group",
-                        "title": "Key Metrics",
-                        "height": 48.0,
-                        "cols": 8,
-                        "metrics": [
-                            { "key": "env/max_depth", "label": "depth" },
-                            { "key": "env/episode_length", "label": "turns" },
-                            { "key": "env/episode_return", "label": "return" },
-                            { "key": "env/buys", "label": "buys" },
-                            { "key": "loss/policy", "label": "policy" },
-                            { "key": "loss/value", "label": "value" },
-                            { "key": "loss/entropy", "label": "entropy" },
-                            { "key": "perf/rollout", "label": "rollout", "unit": "s" }
-                        ]
-                    },
-                    { "type": "metric_wall", "weight": 0.56 }
+                    { "type": "active_fleet", "height": "auto" },
+                    { "type": "experiment_dag", "weight": 1.0 }
                 ]
-            }
-        }),
-        _ => json!({
-            "schemaVersion": 1,
-            "name": "Default",
-            "scope": "builtin:global",
-            "root": {
+            },
+            "inspect": {
                 "type": "col",
                 "children": [
-                    { "type": "vitals", "height": 40.0 },
-                    { "type": "hero_chart", "weight": 0.48 },
-                    { "type": "metric_wall", "weight": 0.52 }
+                    { "type": "vitals", "height": 58.0 },
+                    { "type": "hero_chart", "weight": 0.50 },
+                    { "type": "kpi_strip", "height": 44.0, "metrics": kpis },
+                    { "type": "metric_wall", "weight": 0.50 }
                 ]
+            },
+            "curves": {
+                "type": "col",
+                "children": [
+                    { "type": "vitals", "height": 58.0 },
+                    { "type": "curves_grid", "weight": 1.0 }
+                ]
+            },
+            "constellation": {
+                "type": "constellation"
+            },
+            "eval": {
+                "type": "eval_viewer"
+            },
+            "checkpoints": {
+                "type": "checkpoints_view"
             }
-        }),
+        }
+    })
+}
+
+fn page_name(s: &State, tab: usize) -> &'static str {
+    if s.active_env.is_none() {
+        return "home";
+    }
+    match tab {
+        0 => "overview",
+        1 => "inspect",
+        2 => "curves",
+        3 => "constellation",
+        4 => "eval",
+        _ => "checkpoints",
     }
 }
 
-pub fn render_inspect(
+pub fn render_page(
     s: &State,
+    tab: usize,
     runs: &[usize],
     layer: &mut Vec<El>,
     w: f32,
     h: f32,
 ) -> El {
-    if s.curves_grid {
-        return el()
-            .size(w, h)
-            .child(wall::vitals_strip(s, w).absolute(0., 0.))
-            .child(plots::curves_grid(s, runs, layer, w, (h - 40.).max(200.)).absolute(0., 40.));
+    // Dedicated sweep inspector when a sweep is focused on Inspect tab
+    if s.active_env.is_some() && tab == 1 && s.focused_sweep.is_some() {
+        return sweeps::leaderboard(
+            s,
+            s.focused_sweep.as_deref().unwrap_or_default(),
+            layer,
+            w,
+            h,
+        );
     }
+
     let env_name = focused_env(s);
-    let fallback;
-    let spec = if let Some(v) = s.data.view_spec.as_ref().filter(|v| v["root"].is_object()) {
-        v
-    } else {
-        fallback = default_spec(env_name);
-        &fallback
-    };
-    render_node(s, runs, layer, &spec["root"], w, h)
+    let fallback = default_spec(env_name);
+    let pname = page_name(s, tab);
+    let node = s
+        .data
+        .view_spec
+        .as_ref()
+        .and_then(|v| {
+            if let Some(p) = v["pages"].get(pname).filter(|p| p.is_object()) {
+                Some(p)
+            } else if pname == "inspect" && v["root"].is_object() {
+                Some(&v["root"])
+            } else {
+                None
+            }
+        })
+        .unwrap_or(&fallback["pages"][pname]);
+
+    render_node(s, runs, layer, node, w, h)
+}
+
+fn auto_height(s: &State, node: &Value) -> f32 {
+    match node["type"].as_str().unwrap_or("") {
+        "env_strip" => overview::env_strip_height(s),
+        "active_fleet" => overview::active_fleet_height(s),
+        "vitals" => 58.,
+        "kpi_strip" | "metric_group" => 44.,
+        "note" => 34.,
+        "divider" => 1.,
+        _ => 120.,
+    }
 }
 
 fn render_node(
@@ -109,15 +157,27 @@ fn render_node(
     w: f32,
     h: f32,
 ) -> El {
+    let pad = node["pad"].as_f64().unwrap_or(0.0) as f32;
+    let gap = node["gap"].as_f64().unwrap_or(0.0) as f32;
     match node["type"].as_str().unwrap_or("col") {
         "col" => {
             let children = node["children"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             if children.is_empty() {
                 return el().size(w, h);
             }
+            let iw = (w - pad * 2.).max(0.0);
+            let total_gaps = gap * children.len().saturating_sub(1) as f32;
             let fixed: f32 = children
                 .iter()
-                .filter_map(|c| c["height"].as_f64().map(|v| v as f32))
+                .filter_map(|c| {
+                    if let Some(fh) = c["height"].as_f64() {
+                        Some(fh as f32)
+                    } else if c["height"].as_str() == Some("auto") {
+                        Some(auto_height(s, c))
+                    } else {
+                        None
+                    }
+                })
                 .sum();
             let flex_w: f32 = children
                 .iter()
@@ -125,19 +185,25 @@ fn render_node(
                 .map(|c| c["weight"].as_f64().unwrap_or(1.0) as f32)
                 .sum::<f32>()
                 .max(1e-4);
-            let rem = (h - fixed).max(0.0);
+            let rem = (h - pad * 2. - total_gaps - fixed).max(0.0);
             let mut out = el().size(w, h);
-            let mut y = 0.0;
-            for c_node in children {
+            let mut y = pad;
+            let max_y = (h - pad).max(pad);
+            for (idx, c_node) in children.iter().enumerate() {
                 let ch = if let Some(fh) = c_node["height"].as_f64() {
-                    (fh as f32).min((h - y).max(0.0))
+                    (fh as f32).min((max_y - y).max(0.0))
+                } else if c_node["height"].as_str() == Some("auto") {
+                    auto_height(s, c_node).min((max_y - y).max(0.0))
                 } else {
                     let wt = c_node["weight"].as_f64().unwrap_or(1.0) as f32;
-                    (rem * wt / flex_w).round().min((h - y).max(0.0))
+                    (rem * wt / flex_w).round().min((max_y - y).max(0.0))
                 };
                 if ch > 0.0 {
-                    out = out.child(render_node(s, runs, layer, c_node, w, ch).absolute(0., y));
+                    out = out.child(render_node(s, runs, layer, c_node, iw, ch).absolute(pad, y));
                     y += ch;
+                    if idx + 1 < children.len() {
+                        y += gap;
+                    }
                 }
             }
             out
@@ -147,6 +213,8 @@ fn render_node(
             if children.is_empty() {
                 return el().size(w, h);
             }
+            let ih = (h - pad * 2.).max(0.0);
+            let total_gaps = gap * children.len().saturating_sub(1) as f32;
             let fixed: f32 = children
                 .iter()
                 .filter_map(|c| c["width"].as_f64().map(|v| v as f32))
@@ -157,35 +225,53 @@ fn render_node(
                 .map(|c| c["weight"].as_f64().unwrap_or(1.0) as f32)
                 .sum::<f32>()
                 .max(1e-4);
-            let rem = (w - fixed).max(0.0);
+            let rem = (w - pad * 2. - total_gaps - fixed).max(0.0);
             let mut out = el().size(w, h);
-            let mut x = 0.0;
+            let mut x = pad;
+            let max_x = (w - pad).max(pad);
             for (i, c_node) in children.iter().enumerate() {
                 let cw = if let Some(fw) = c_node["width"].as_f64() {
-                    (fw as f32).min((w - x).max(0.0))
+                    (fw as f32).min((max_x - x).max(0.0))
                 } else {
                     let wt = c_node["weight"].as_f64().unwrap_or(1.0) as f32;
-                    (rem * wt / flex_w).round().min((w - x).max(0.0))
+                    (rem * wt / flex_w).round().min((max_x - x).max(0.0))
                 };
                 if cw > 0.0 {
-                    if i > 0 {
-                        out = out.child(rule(1., h).absolute(x, 0.));
-                    }
-                    out = out.child(render_node(s, runs, layer, c_node, cw, h).absolute(x, 0.));
+                    out = out.child(render_node(s, runs, layer, c_node, cw, ih).absolute(x, pad));
                     x += cw;
+                    if i + 1 < children.len() {
+                        x += gap;
+                    }
                 }
             }
             out
         }
+        "env_strip" => overview::render_env_strip(s, w, h),
+        "active_fleet" => overview::render_active_fleet(s, w, h),
+        "experiment_dag" => overview::render_experiment_dag(s, w, h),
         "vitals" => wall::vitals_strip(s, w),
         "hero_chart" => plots::curves(s, runs, layer, w, h),
+        "curves_grid" => plots::curves_grid(s, runs, layer, w, h),
         "metric_wall" => wall::metric_wall_panel(s, runs, w, h),
-        "metric_group" => metric_group(s, node, w, h),
+        "kpi_strip" | "metric_group" => metric_group(s, node, w, h),
+        "constellation" => {
+            let star_runs = if s.constellation_all_env {
+                &s.index.visible
+            } else {
+                runs
+            };
+            plots::chart(s, star_runs, layer, w, h)
+        }
+        "eval_viewer" => eval::evaluation(s, layer, w, h),
+        "checkpoints_view" => {
+            let refs: Vec<&Value> = runs.iter().map(|&i| &s.data.runs[i]).collect();
+            tables::checkpoints(s, &refs, w, h)
+        }
         "note" => {
             let txt = node["text"].as_str().unwrap_or("");
             rect(w, h, PANEL, 0.)
-                .child(rule(w, 1.).absolute(0., 0.))
-                .child(label(txt, 12.5, MUTED).w(w - 32.).truncate_fade().absolute(16., (h - 16.) * 0.5))
+                .child(rule(w, 1.).absolute(0., h - 1.))
+                .child(label(txt, 12., MUTED).w(w - 28.).truncate_fade().absolute(14., (h - 16.) * 0.5))
         }
         "divider" => rule(w, 1.),
         _ => el().size(w, h),
@@ -193,27 +279,12 @@ fn render_node(
 }
 
 fn metric_group(s: &State, node: &Value, w: f32, h: f32) -> El {
-    let title = node["title"].as_str().unwrap_or("Metrics");
     let items = node["metrics"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let compact = h <= 58. && !items.is_empty();
-    let cols = if compact {
-        items.len().clamp(1, 10)
-    } else {
-        node["cols"].as_u64().unwrap_or(3).clamp(1, 8) as usize
-    };
-    let mut box_el = rect(w, h, PANEL, 0.).child(rule(w, 1.).absolute(0., 0.));
-    if !compact {
-        box_el = box_el.child(
-            label(title.to_uppercase(), 10.5, MUTED)
-                .font(TextStyle::new(10.5, 600.))
-                .absolute(16., 8.),
-        );
-    }
-    let body_y = if compact { 4. } else { 26. };
-    let body_h = (h - body_y - 4.).max(16.);
-    let rows_n = items.len().div_ceil(cols).max(1);
-    let row_h = (body_h / rows_n as f32).min(if compact { 42. } else { 30. });
-    let col_w = (w - 32.) / cols as f32;
+    let cols = items.len().clamp(1, 10);
+    let mut box_el = rect(w, h, PANEL, 0.)
+        .child(rule(w, 1.).absolute(0., 0.))
+        .child(rule(w, 1.).absolute(0., h - 1.));
+    let col_w = (w - 24.) / cols as f32;
     let focused_run = s.data.runs.iter().find(|r| id(r) == s.data.focus);
     for (idx, item) in items.iter().enumerate() {
         let key = item["key"].as_str().or_else(|| item.as_str()).unwrap_or("");
@@ -224,10 +295,7 @@ fn metric_group(s: &State, node: &Value, w: f32, h: f32) -> El {
             .as_str()
             .unwrap_or_else(|| key.rsplit('/').next().unwrap_or(key));
         let unit = item["unit"].as_str().unwrap_or("");
-        let r = idx / cols;
-        let col_i = idx % cols;
-        let x = 16. + col_i as f32 * col_w;
-        let y = body_y + r as f32 * row_h;
+        let x = 12. + idx as f32 * col_w;
         let line = s
             .data
             .series
@@ -244,35 +312,25 @@ fn metric_group(s: &State, node: &Value, w: f32, h: f32) -> El {
             .unwrap_or_else(|| "—".into());
         let active = s.metric == key;
         let k_owned = key.to_owned();
-        let cw = (col_w - 6.).max(44.);
-        let cell = if compact {
-            el().size(cw, row_h)
-                .radius(3.)
-                .fill(if active { c(RAISED) } else { c(PANEL) })
-                .hover_fill(c(RAISED))
-                .help(format!("{key}: {val_str} (click to plot)"))
-                .child(mono(lbl, 10.5, MUTED).w(cw - 8.).truncate_fade().absolute(6., 4.))
-                .child(mono(val_str, 13.5, if active { ICE } else { WHITE }).w(cw - 8.).truncate_fade().absolute(6., 19.))
-        } else {
-            el().size(cw, row_h)
-                .radius(3.)
-                .fill(if active { c(RAISED) } else { c(PANEL) })
-                .hover_fill(c(RAISED))
-                .help(format!("{key}: {val_str} (click to plot)"))
-                .child(mono(lbl, 11.5, MUTED).w((col_w * 0.48).max(28.)).truncate_fade().absolute(4., 5.))
-                .child(
-                    right(val_str, 12.5, if active { ICE } else { WHITE }, (col_w * 0.48).max(34.))
-                        .absolute((col_w * 0.48).max(30.), 4.),
-                )
-        }
-        .on_press(move |s: &mut State| {
-            s.metric = k_owned.clone();
-            s.curve_zoom = Default::default();
-            s.hover = None;
-            s.save_prefs();
-            s.refresh();
-        });
-        box_el = box_el.child(cell.absolute(x, y));
+        let cw = (col_w - 4.).max(44.);
+        let cell = el()
+            .size(cw, h - 6.)
+            .radius(4.)
+            .fill(c(if active { RAISED } else { PANEL }))
+            .hover_fill(c(RAISED))
+            .help(format!("{key}: {val_str} (click to plot)"))
+            .child(mono(lbl, 10.5, MUTED).w(cw - 8.).truncate_fade().absolute(6., 4.))
+            .child(
+                mono(val_str, 13., if active { PRIMARY } else { WHITE })
+                    .w(cw - 8.)
+                    .truncate_fade()
+                    .absolute(6., 18.),
+            )
+            .on_press(move |s: &mut State| {
+                s.pick_metric(k_owned.clone());
+                s.refresh();
+            });
+        box_el = box_el.child(cell.absolute(x, 3.));
     }
     box_el
 }

@@ -10,64 +10,124 @@ fn logo_pixels() -> &'static rune::Pixels {
 
 pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
     let mut bar = el()
-        .size(w, 44.)
+        .size(w, 42.)
         .fill(c(BG))
         .window_drag()
-        .child(rule(w, 1.).absolute(0., 43.))
+        .child(rule(w, 1.).absolute(0., 41.))
         .child(
-            el().size(28., 28.)
+            el().size(24., 24.)
                 .pixels(logo_pixels())
-                .absolute(14., 8.),
+                .absolute(12., 9.),
         )
         .child(
-            label("Observatory", 16.5, WHITE)
-                .font(TextStyle::new(16.5, 600.))
-                .absolute(48., 11.),
-        );
-    if !s.auth {
-        let mut x = 166.;
-        for (i, width) in [78., 68., 104., 82., 144.].into_iter().enumerate() {
-            let active = i == s.tab;
-            let tab = el()
-                .size(width, 42.)
-                .center()
+            label("Observatory", 15.5, WHITE)
+                .font(TextStyle::new(15.5, 600.))
                 .no_window_drag()
-                .key(format!("tab{i}"))
+                .on_press(|s: &mut State| s.enter_home())
+                .absolute(42., 11.),
+        );
+
+    if !s.auth {
+        // First-class Environment Switcher: Home | craftax | nethack ...
+        let mut x = 144.;
+        let home_on = s.active_env.is_none();
+        let home_w = 52.;
+        bar = bar.child(
+            el().size(home_w, 24.)
+                .no_window_drag()
+                .radius(4.)
+                .fill(c(if home_on { HIGHEST } else { BG }))
+                .border(1., c(if home_on { 0x375570 } else { BG }))
+                .hover_fill(c(RAISED))
+                .center()
+                .key("env-home")
                 .role("button")
                 .focusable(true)
-                .label(TABS[i])
-                .hover_brightness(1.55)
-                .child(label(
-                    TABS[i],
-                    13.5,
-                    if active { WHITE } else { 0x7e8a9e },
+                .child(label("Home", 12.5, if home_on { WHITE } else { MUTED }))
+                .on_press(|s: &mut State| s.enter_home())
+                .absolute(x, 9.),
+        );
+        x += home_w + 4.;
+
+        for es in s.index.all_envs.iter().take(4) {
+            let active = s.active_env.as_deref() == Some(es.name.as_str());
+            let has_live = es.active > 0;
+            let ew = (es.name.len() as f32 * 7.2 + if has_live { 26. } else { 18. }).max(58.);
+            let env_owned = es.name.clone();
+            let mut btn = el()
+                .size(ew, 24.)
+                .no_window_drag()
+                .radius(4.)
+                .fill(c(if active { 0x1D3347 } else { PANEL }))
+                .border(1., c(if active { 0x375570 } else { EDGE }))
+                .hover_fill(c(RAISED))
+                .key(format!("env-{}", es.name))
+                .role("button")
+                .focusable(true)
+                .help(format!(
+                    "{} · {} runs · {} live{}",
+                    es.name,
+                    es.runs,
+                    es.active,
+                    es.best_score.map(|v| format!(" · best {}", num(v))).unwrap_or_default()
                 ))
-                .on_press(move |s: &mut State| {
-                    s.navigate(i, None, None);
-                });
-            bar = bar.child(tab.absolute(x, 0.));
-            if active {
-                let mid = x + width / 2.;
-                bar = bar
-                    .child(
-                        el().size(width - 14., 2.)
-                            .radius(1.)
-                            .fill(c(ICE))
-                            .absolute(mid - (width - 14.) / 2., 42.),
-                    );
+                .on_press(move |s: &mut State| s.enter_env(&env_owned, None));
+            if has_live {
+                btn = btn
+                    .child(rect(5., 5., PRIMARY, 2.5).absolute(8., 9.5))
+                    .child(mono(&es.name, 11.5, if active { WHITE } else { MUTED }).absolute(17., 5.));
+            } else {
+                btn = btn.center().child(mono(&es.name, 11.5, if active { WHITE } else { MUTED }));
             }
-            x += width;
+            bar = bar.child(btn.absolute(x, 9.));
+            x += ew + 4.;
         }
 
-        // Right-aligned merged status cluster (reclaims the old 32px second bar!)
+        // Scoped sub-tabs appear ONLY when inside an environment!
+        if s.active_env.is_some() {
+            x += 6.;
+            bar = bar.child(rule(1., 18.).absolute(x, 12.));
+            x += 10.;
+            for (i, width) in [72., 60., 58., 94., 72., 90.].into_iter().enumerate() {
+                let active = i == s.tab;
+                let tab = el()
+                    .size(width, 40.)
+                    .center()
+                    .no_window_drag()
+                    .key(format!("tab{i}"))
+                    .role("button")
+                    .focusable(true)
+                    .label(TABS[i])
+                    .hover_brightness(1.35)
+                    .child(label(
+                        TABS[i],
+                        13.,
+                        if active { WHITE } else { MUTED },
+                    ))
+                    .on_press(move |s: &mut State| {
+                        s.navigate(i, None, None);
+                    });
+                bar = bar.child(tab.absolute(x, 0.));
+                if active {
+                    bar = bar.child(
+                        el().size(width - 12., 2.)
+                            .fill(c(PRIMARY))
+                            .absolute(x + 6., 40.),
+                    );
+                }
+                x += width;
+            }
+        }
+
+        // Right status cluster
         let right_edge = {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                w - 110.
+                w - 106.
             }
             #[cfg(target_arch = "wasm32")]
             {
-                w - 14.
+                w - 12.
             }
         };
         let starting = !s.error.is_empty() && hub::hub_starting();
@@ -82,17 +142,17 @@ pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
         };
         let box_word = if s.data.boxes == 1 { "box" } else { "boxes" };
         let live_txt = format!("{live_word} · {} {box_word}", s.data.boxes);
-        let live_w = (live_txt.len() as f32 * 6.9 + 28.).max(96.);
+        let live_w = (live_txt.len() as f32 * 6.8 + 26.).max(92.);
         let live_x = right_edge - live_w;
         let live_col = if live_word == "Live" || starting {
-            MINT
+            PRIMARY
         } else {
             MUTED
         };
         let live_dot = if starting {
             live_spinner(10.).absolute(8., 7.)
         } else {
-            rect(6., 6., live_col, 3.).absolute(10., 9.)
+            rect(6., 6., live_col, 3.).absolute(9., 9.)
         };
         bar = bar.child(
             el().size(live_w, 24.)
@@ -102,11 +162,11 @@ pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
                 .border(1., c(EDGE))
                 .hover_fill(c(RAISED))
                 .help(format!(
-                    "Hub {} · Click to manage SSH boxes & hub (right-click to pause/resume)",
+                    "Hub {} · Click to manage SSH boxes & global input controls (right-click to pause/resume)",
                     s.host
                 ))
                 .child(live_dot)
-                .child(mono(live_txt, 11.5, live_col).absolute(22., 5.))
+                .child(mono(live_txt, 11.5, live_col).absolute(20., 5.))
                 .on_press(|s: &mut State| {
                     s.boxes_open = !s.boxes_open;
                     s.box_msg.clear();
@@ -120,39 +180,39 @@ pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
                         s.refresh();
                     }
                 })
-                .absolute(live_x, 10.),
+                .absolute(live_x, 9.),
         );
 
         let mut cursor_x = live_x - 8.;
         if s.index.drops > 0 {
             let drop_txt = format!("⚠ {} drops", s.index.drops);
-            let drop_w = drop_txt.len() as f32 * 6.9 + 16.;
+            let drop_w = drop_txt.len() as f32 * 6.8 + 16.;
             cursor_x -= drop_w;
             bar = bar.child(
                 el().size(drop_w, 24.)
                     .no_window_drag()
                     .radius(4.)
-                    .fill(c(0x3a1820))
-                    .border(1., c(0x6b2a36))
+                    .fill(c(0x3B1B1E))
+                    .border(1., c(0x5E2C30))
                     .help("Telemetry frames dropped due to backpressure".to_owned())
-                    .child(mono(drop_txt, 11.5, 0xf28b96).absolute(8., 5.))
-                    .absolute(cursor_x, 10.),
+                    .child(mono(drop_txt, 11.5, ROSE).absolute(8., 5.))
+                    .absolute(cursor_x, 9.),
             );
             cursor_x -= 10.;
         }
 
         let summary = if !s.error.is_empty() && !starting {
-            short(&s.error, 34)
+            short(&s.error, 30)
         } else {
             format!(
                 "{} runs · {} active · {} sel",
-                s.data.runs.len(),
+                s.index.visible.len(),
                 s.index.active,
                 s.index.selected.len()
             )
         };
-        let sum_w = summary.len() as f32 * 6.8 + 4.;
-        if cursor_x - sum_w > x + 8. {
+        let sum_w = summary.len() as f32 * 6.7 + 4.;
+        if cursor_x - sum_w > x + 10. {
             bar = bar.child(
                 mono(
                     summary,
@@ -163,7 +223,7 @@ pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
                         MUTED
                     },
                 )
-                .absolute(cursor_x - sum_w, 15.),
+                .absolute(cursor_x - sum_w, 14.),
             );
         }
     }
@@ -180,7 +240,7 @@ pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
         {
             let button = rune_kit::Button::new(glyph)
                 .variant(rune_kit::ButtonVariant::Ghost)
-                .label_with(move |_, _| label(glyph, 16., MUTED))
+                .label_with(move |_, _| label(glyph, 15., MUTED))
                 .help(name)
                 .on_press(move |_: &mut State, tx: &mut rune::Tx| match i {
                     0 => tx.minimize(),
@@ -192,7 +252,7 @@ pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
                 .no_window_drag()
                 .key(format!("window-{i}"))
                 .label(name);
-            bar = bar.child(button.absolute(w - 102. + 32. * i as f32, 6.));
+            bar = bar.child(button.absolute(w - 98. + 32. * i as f32, 5.));
         }
     }
     #[cfg(target_arch = "wasm32")]

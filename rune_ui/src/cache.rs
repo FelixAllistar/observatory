@@ -1,13 +1,17 @@
 use super::*;
-use std::cell::RefCell;
 
 // El clones share Rune's Rc<Shape>. Keep only the last size/settings for each
-// plot and drop all data-dependent entries together on a new selection or load.
+// plot so live 2s polling never throws away unchanged charts, stars, DAGs, or tiles.
 #[derive(Default)]
 pub struct PlotCache {
     pub curves: Slot<plots::CurveKey, plots::Curves>,
+    pub curve_hi: Slot<(plots::CurveKey, usize), El>,
+    pub grid_cells: std::collections::BTreeMap<String, Slot<plots::GridCellKey, plots::GridCell>>,
     pub stars: Slot<plots::StarKey, plots::Stars>,
-    pub tiles: std::collections::BTreeMap<String, Slot<(String, f32, f32, bool, bool, u32, bool, bool), El>>,
+    pub star_hi: Slot<(plots::StarKey, usize), Option<El>>,
+    pub dag: Slot<overview::DagKey, overview::DagGraph>,
+    pub dag_edges: Slot<overview::DagEdgeKey, (El, Vec<(f32, f32, String)>)>,
+    pub tiles: std::collections::BTreeMap<String, Slot<(String, f32, f32, bool, bool, u32, bool, bool, u64), El>>,
 }
 
 pub struct Slot<K, V>(Option<(K, V)>);
@@ -35,10 +39,30 @@ pub enum SidebarItem {
     Run(usize),
 }
 
+#[derive(Clone, Debug)]
+pub struct EnvSummary {
+    pub name: String,
+    pub runs: usize,
+    pub active: usize,
+    pub best_score: Option<f32>,
+    pub exps: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LineageOffset {
+    pub steps: f32,
+    pub uptime: f32,
+    pub epoch: f32,
+}
+
 #[derive(Default)]
 pub struct RunIndex {
     pub visible: Vec<usize>,
     pub selected: Vec<usize>,
+    pub visible_sig: u64,
+    pub selected_sig: u64,
+    pub all_envs: Vec<EnvSummary>,
+    pub lineage_offsets: std::collections::BTreeMap<String, LineageOffset>,
     pub sidebar_items: Vec<SidebarItem>,
     pub sweep_map: std::collections::BTreeMap<String, sweeps::SweepSummary>,
     pub filters: [Vec<String>; 4],
@@ -49,18 +73,66 @@ pub struct RunIndex {
     pub drops: u64,
     pub metrics: Vec<String>,
     pub axes: Vec<String>,
-    pub plots: RefCell<PlotCache>,
+}
+fn fnv_mix(mut h: u64, s: &str) -> u64 {
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^ 0xff
 }
 impl RunIndex {
     pub fn build(s: &State) -> Self {
         let all = &s.data.runs;
         let mut index = Self::default();
+        let mut vis_h = 0xcbf29ce484222325u64;
+        let mut sel_h = 0xcbf29ce484222325u64;
         let mut options: [BTreeSet<String>; 4] = Default::default();
         let mut keys = BTreeSet::new();
         let mut config = BTreeSet::new();
         let mut sweep_groups: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
-        let mut sweep_order: Vec<String> = Vec::new();
+        let mut env_acc: std::collections::BTreeMap<String, EnvSummary> = Default::default();
+        for exp in &s.data.experiments {
+            let e = field(exp, "env");
+            if !e.is_empty() {
+                env_acc
+                    .entry(e.to_owned())
+                    .or_insert_with(|| EnvSummary {
+                        name: e.to_owned(),
+                        runs: 0,
+                        active: 0,
+                        best_score: None,
+                        exps: 0,
+                    })
+                    .exps += 1;
+            }
+        }
+        let scope_env = s.active_env.as_deref();
         for (i, r) in all.iter().enumerate() {
+            let r_env = field(r, "env");
+            if !r_env.is_empty() && !s.selection.hidden.contains(id(r)) {
+                let es = env_acc
+                    .entry(r_env.to_owned())
+                    .or_insert_with(|| EnvSummary {
+                        name: r_env.to_owned(),
+                        runs: 0,
+                        active: 0,
+                        best_score: None,
+                        exps: 0,
+                    });
+                es.runs += 1;
+                if r["status"] == "running" {
+                    es.active += 1;
+                }
+                if let Some(sc) = s.value(r, "score") {
+                    es.best_score = Some(es.best_score.map_or(sc, |b| b.max(sc)));
+                }
+            }
+            if let Some(ae) = scope_env {
+                if r_env != ae {
+                    continue;
+                }
+            }
             index.active += usize::from(r["status"] == "running");
             index.hidden += usize::from(s.selection.hidden.contains(id(r)));
             index.drops += r["drops"].as_u64().unwrap_or_default();
@@ -78,26 +150,33 @@ impl RunIndex {
                     }
                 }
             }
-            if s.selection.visible(r) {
+            if s.selection.visible_in(r, scope_env) {
                 index.visible.push(i);
+                vis_h = fnv_mix(vis_h, id(r));
                 if !s.selection.excluded.contains(id(r)) {
                     index.selected.push(i);
+                    sel_h = fnv_mix(sel_h, id(r));
                 }
                 if let Some(sw_key) = sw {
-                    if !sweep_groups.contains_key(&sw_key) {
-                        sweep_order.push(sw_key.clone());
-                    }
                     sweep_groups.entry(sw_key).or_default().push(i);
                 }
             }
         }
-        // Build ranked summaries and interleave sweeps right where their first trial appears.
+        let mut all_envs: Vec<EnvSummary> = env_acc.into_values().collect();
+        all_envs.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| b.runs.cmp(&a.runs))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        index.all_envs = all_envs;
+        index.visible_sig = vis_h;
+        index.selected_sig = sel_h;
         let mut emitted_sweeps = BTreeSet::new();
         for (k, idxs) in sweep_groups {
             let summary = sweeps::SweepSummary::build(s, k.clone(), idxs);
             index.sweep_map.insert(k, summary);
         }
-        let _ = sweep_order;
         for &i in &index.visible {
             let r = &all[i];
             if let Some(sw_key) = sweeps::sweep_id(r) {
@@ -130,8 +209,195 @@ impl RunIndex {
                 .cloned(),
         );
         index.axes.extend(config);
+        index.lineage_offsets = compute_lineage_offsets(all, &s.data.experiments);
         index
     }
+}
+
+pub fn compute_lineage_offsets(
+    runs: &[Value],
+    experiments: &[Value],
+) -> std::collections::BTreeMap<String, LineageOffset> {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let mut by_env_id: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut by_id: HashMap<&str, usize> = HashMap::new();
+    let mut by_hash: HashMap<&str, usize> = HashMap::new();
+    for (i, r) in runs.iter().enumerate() {
+        let rid = field(r, "run_id");
+        let env = field(r, "env");
+        let h = id(r);
+        if !rid.is_empty() {
+            by_env_id.entry((env, rid)).or_insert(i);
+            by_id.entry(rid).or_insert(i);
+        }
+        if !h.is_empty() {
+            by_hash.insert(h, i);
+        }
+    }
+    let resolve_ref = |token: &str, env_hint: &str| -> Option<usize> {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return None;
+        }
+        if let Some(&idx) = by_hash.get(tok) {
+            return Some(idx);
+        }
+        if !env_hint.is_empty() {
+            if let Some(&idx) = by_env_id.get(&(env_hint, tok)) {
+                return Some(idx);
+            }
+        }
+        if let Some(&idx) = by_id.get(tok) {
+            return Some(idx);
+        }
+        if tok.len() >= 6 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Some(pos) = runs.iter().position(|r| id(r).starts_with(tok)) {
+                return Some(pos);
+            }
+        }
+        None
+    };
+
+    // Map experiment id -> (parent_exp_id, resolved_run_idx)
+    let mut exp_run: HashMap<&str, usize> = HashMap::new();
+    let mut run_to_exp_parent: HashMap<usize, &str> = HashMap::new();
+    for e in experiments {
+        let eid = field(e, "id");
+        let rref = field(e, "run");
+        let env = field(e, "env");
+        if let Some(ri) = resolve_ref(rref, env).or_else(|| resolve_ref(eid, env)) {
+            if !eid.is_empty() {
+                exp_run.insert(eid, ri);
+            }
+            let par = field(e, "parent");
+            if !par.is_empty() {
+                run_to_exp_parent.entry(ri).or_insert(par);
+            }
+        }
+    }
+
+    // Determine direct parent (parent_idx, ckpt_steps) for every fine-tuned run
+    let mut direct: Vec<Option<(Option<usize>, Option<f64>)>> = vec![None; runs.len()];
+    for (i, r) in runs.iter().enumerate() {
+        let Some((parent_tok, ckpt_steps)) = plots::parent_info(r) else {
+            continue;
+        };
+        let env = field(r, "env");
+        let mut p_idx = resolve_ref(&parent_tok, env);
+        // Fallback: if checkpoint was copied to e.g. `parent_r1_20b.bin`, use experiments.json parent!
+        if p_idx.is_none() {
+            if let Some(&par_eid) = run_to_exp_parent.get(&i) {
+                p_idx = exp_run.get(par_eid).copied();
+            }
+        }
+        if p_idx == Some(i) {
+            p_idx = None;
+        }
+        direct[i] = Some((p_idx, ckpt_steps));
+    }
+
+    fn resolve_rec(
+        i: usize,
+        runs: &[Value],
+        direct: &[Option<(Option<usize>, Option<f64>)>],
+        memo: &mut Vec<Option<LineageOffset>>,
+        visiting: &mut BTreeSet<usize>,
+    ) -> LineageOffset {
+        if let Some(v) = memo[i] {
+            return v;
+        }
+        let Some((p_opt, ckpt_steps)) = direct[i] else {
+            memo[i] = Some(LineageOffset::default());
+            return LineageOffset::default();
+        };
+        if !visiting.insert(i) {
+            return LineageOffset::default();
+        }
+        let off = if let Some(pi) = p_opt {
+            let poff = resolve_rec(pi, runs, direct, memo, visiting);
+            let pr = &runs[pi];
+            let p_steps = pr["latest_steps"].as_f64().unwrap_or(0.0);
+            let p_up = pr["latest_uptime"].as_f64().unwrap_or(0.0);
+            let p_ep = pr["latest_epoch"].as_f64().unwrap_or(0.0);
+            let stage_steps = ckpt_steps.filter(|&v| v > 0.0).unwrap_or(p_steps);
+            let frac = if p_steps > 0.0 && stage_steps > 0.0 {
+                (stage_steps / p_steps).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            LineageOffset {
+                steps: poff.steps + stage_steps as f32,
+                uptime: poff.uptime + (p_up * frac) as f32,
+                epoch: poff.epoch + (p_ep * frac) as f32,
+            }
+        } else if let Some(cs) = ckpt_steps.filter(|&v| v > 0.0) {
+            LineageOffset {
+                steps: cs as f32,
+                uptime: 0.0,
+                epoch: 0.0,
+            }
+        } else {
+            LineageOffset::default()
+        };
+        visiting.remove(&i);
+        memo[i] = Some(off);
+        off
+    }
+
+    let mut memo: Vec<Option<LineageOffset>> = vec![None; runs.len()];
+    let mut visiting = BTreeSet::new();
+    let mut out = BTreeMap::new();
+    for i in 0..runs.len() {
+        let off = resolve_rec(i, runs, &direct, &mut memo, &mut visiting);
+        if off.steps > 0.0 || off.uptime > 0.0 || off.epoch > 0.0 {
+            out.insert(id(&runs[i]).to_owned(), off);
+        }
+    }
+    out
+}
+
+#[test]
+fn lineage_offsets_sum_multi_hop_steps_and_uptime() {
+    use serde_json::json;
+    let runs = vec![
+        json!({
+            "run_hash": "aaaa1111", "run_id": "base_20b", "env": "craftax",
+            "latest_steps": 20_000_000_000u64, "latest_uptime": 40_000.0, "latest_epoch": 10000,
+            "cfg": {"base.load_model_path": "None"}
+        }),
+        json!({
+            "run_hash": "bbbb2222", "run_id": "ft1_2b", "env": "craftax",
+            "latest_steps": 2_000_000_000u64, "latest_uptime": 4_000.0, "latest_epoch": 1000,
+            "cfg": {"base.load_model_path": "/w/parent_base_20b.bin"}
+        }),
+        json!({
+            "run_hash": "cccc3333", "run_id": "ft2_1b", "env": "craftax",
+            "latest_steps": 1_000_000_000u64, "latest_uptime": 2_000.0, "latest_epoch": 500,
+            "cfg": {"base.load_model_path": "/w/checkpoints/craftax/ft1_2b/0000001000000000.bin"}
+        }),
+        json!({
+            "run_hash": "dddd4444", "run_id": "fresh_scratch", "env": "craftax",
+            "latest_steps": 500_000_000u64, "latest_uptime": 1_000.0, "latest_epoch": 250,
+            "cfg": {"base.load_model_path": "None"}
+        }),
+    ];
+    let exps = vec![
+        json!({"id": "e_base", "env": "craftax", "run": "base_20b", "parent": ""}),
+        json!({"id": "e_ft1", "env": "craftax", "run": "ft1_2b", "parent": "e_base"}),
+        json!({"id": "e_fresh", "env": "craftax", "run": "fresh_scratch", "parent": "e_ft1"}),
+    ];
+    let offs = compute_lineage_offsets(&runs, &exps);
+    assert!(!offs.contains_key("aaaa1111"));
+    // Clean from-scratch run gets NO offset even if it has an experiment parent!
+    assert!(!offs.contains_key("dddd4444"));
+    // ft1 loaded copied parent_base_20b.bin -> resolved via experiment parent e_base
+    let o1 = offs["bbbb2222"];
+    assert!((o1.steps - 20e9).abs() < 1e4);
+    assert!((o1.uptime - 40_000.0).abs() < 1.0);
+    // ft2 loaded 1B (50%) checkpoint of ft1 -> 20B + 1B = 21B steps, 40000 + 2000 = 42000s uptime!
+    let o2 = offs["cccc3333"];
+    assert!((o2.steps - 21e9).abs() < 1e4);
+    assert!((o2.uptime - 42_000.0).abs() < 1.0);
 }
 
 #[test]

@@ -259,6 +259,8 @@ fn diff(s: &State, runs: &[&Value], page: usize, w: f32, h: f32) -> El {
 }
 
 pub fn checkpoints(s: &State, runs: &[&Value], w: f32, h: f32) -> El {
+    let top_h = 244.;
+    let bot_h = (h - top_h).max(200.);
     let pages = runs.len().div_ceil(4).max(1);
     let page = s.page.min(pages - 1);
     let total_bytes: u64 = s
@@ -272,73 +274,81 @@ pub fn checkpoints(s: &State, runs: &[&Value], w: f32, h: f32) -> El {
         s.data.checkpoints.len(),
         total_bytes as f64 / 1048576.0
     );
-    el().size(w, h)
-        .child(title("Checkpoints").absolute(24., 14.))
+    let top_panel = rect(w, top_h, BG, 0.)
+        .child(rect(w, 42., PANEL, 0.).absolute(0., 0.))
+        .child(rule(w, 1.).absolute(0., 41.))
+        .child(rule(w, 1.).absolute(0., top_h - 1.))
         .child(
-            el().size(240., 24.)
+            label("Checkpoints", 15., WHITE)
+                .font(TextStyle::new(15., 600.))
+                .absolute(18., 11.),
+        )
+        .child(
+            el().size(240., 22.)
                 .radius(4.)
-                .fill(c(PANEL))
+                .fill(c(SURFACE_LOWEST))
                 .border(1., c(EDGE))
                 .child(
-                    mono(short(focused(s), 30), 12., ICE)
+                    mono(short(focused(s), 30), 11.5, PRIMARY)
                         .w(224.)
                         .truncate_fade()
-                        .absolute(8., 4.),
+                        .absolute(8., 3.),
                 )
-                .absolute(172., 16.),
+                .absolute(126., 10.),
         )
-        .child(label(short(&s.notice, 52), 12., MINT).absolute(426., 20.))
-        .child(right(snap_meta, 11.5, MUTED, 220.).absolute(w - 244., 20.))
-        .child(hyper_ribbon(s, w).absolute(0., 48.))
-        .child(files(s, w).absolute(24., 82.))
-        .child(rule(w, 1.).absolute(0., 260.))
-        .child(title("Config diff").absolute(24., 274.))
+        .child(label(short(&s.notice, 48), 11.5, MINT).absolute(380., 14.))
+        .child(right(snap_meta, 11.5, MUTED, 220.).absolute(w - 238., 14.))
+        .child(hyper_ribbon(s, w).absolute(0., 42.))
+        .child(files(s, w).absolute(16., 74.));
+
+    let bot_panel = rect(w, bot_h, BG, 0.)
+        .child(rect(w, 42., PANEL, 0.).absolute(0., 0.))
+        .child(rule(w, 1.).absolute(0., 41.))
+        .child(
+            label("Config diff", 15., WHITE)
+                .font(TextStyle::new(15., 600.))
+                .absolute(18., 11.),
+        )
         .child(
             label(
-                format!("Comparing {} selected runs (Ctrl+click in sidebar to add more)", runs.len()),
-                12.,
+                format!("Comparing {} selected runs", runs.len()),
+                11.5,
                 MUTED,
             )
-            .absolute(162., 282.),
+            .absolute(118., 15.),
         )
         .child(
-            text_input(&s.cfg_search, TextStyle::new(12.5, 400.))
+            text_input(&s.cfg_search, TextStyle::new(12., 400.))
                 .key("cfg-search")
-                .size(180., 26.)
+                .size(176., 24.)
                 .padding(5.)
                 .radius(4.)
-                .fill(c(PANEL))
+                .fill(c(SURFACE_LOWEST))
                 .border(1., c(EDGE))
                 .color(c(WHITE))
                 .placeholder("Filter parameters…", c(MUTED))
                 .on_edit(|s: &mut State| &mut s.cfg_search)
-                .absolute(w - 446., 277.),
+                .absolute(w - 434., 9.),
         )
         .child(
-            el().size(90., 26.)
-                .radius(4.)
-                .fill(c(if s.cfg_diffs_only { 0x162436 } else { PANEL }))
-                .border(1., c(if s.cfg_diffs_only { ICE } else { EDGE }))
-                .hover_fill(c(RAISED))
-                .center()
-                .child(mono(
-                    "Diffs only",
-                    11.5,
-                    if s.cfg_diffs_only { WHITE } else { MUTED },
-                ))
+            pill("Diffs only", 88., s.cfg_diffs_only)
                 .on_press(|s: &mut State| s.cfg_diffs_only = !s.cfg_diffs_only)
-                .absolute(w - 258., 277.),
+                .absolute(w - 248., 9.),
         )
         .child(
-            action("‹", 34., false)
+            action("‹", 32., false)
                 .on_press(move |s: &mut State| s.page = (page + pages - 1) % pages)
-                .absolute(w - 156., 274.),
+                .absolute(w - 148., 6.),
         )
-        .child(mono(format!("{} / {}", page + 1, pages), 12., MUTED).absolute(w - 110., 282.))
+        .child(mono(format!("{} / {}", page + 1, pages), 11.5, MUTED).absolute(w - 106., 14.))
         .child(
-            action("›", 34., false)
+            action("›", 32., false)
                 .on_press(move |s: &mut State| s.page = (page + 1) % pages)
-                .absolute(w - 58., 274.),
+                .absolute(w - 52., 6.),
         )
-        .child(diff(s, runs, page, w, h).absolute(24., 316.))
+        .child(diff(s, runs, page, w, bot_h + 308.).absolute(16., 48.));
+
+    el().size(w, h)
+        .child(top_panel.absolute(0., 0.))
+        .child(bot_panel.absolute(0., top_h))
 }

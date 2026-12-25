@@ -297,34 +297,86 @@ pub fn leaderboard(s: &State, sweep_key: &str, layer: &mut Vec<El>, w: f32, h: f
     };
     let mut ranked = sw.runs.clone();
     let min_goal = sw.goal.eq_ignore_ascii_case("minimize");
+    let sort_col = s.sweep_sort_col.as_str();
+    let sort_asc = s.sweep_sort_asc;
+    let cmp_opt_f64 = |a: Option<f64>, b: Option<f64>| -> std::cmp::Ordering {
+        match (a, b) {
+            (Some(x), Some(y)) => {
+                if sort_asc {
+                    x.total_cmp(&y)
+                } else {
+                    y.total_cmp(&x)
+                }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+    };
     ranked.sort_by(|&a, &b| {
         let ra = &s.data.runs[a];
         let rb = &s.data.runs[b];
-        match s.sweep_sort {
-            1 => {
-                let ta = final_score(ra);
-                let tb = final_score(rb);
+        match sort_col {
+            "trial" => {
+                let ta = sweep_trial_num(field(ra, "run_id"))
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(u32::MAX);
+                let tb = sweep_trial_num(field(rb, "run_id"))
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(u32::MAX);
+                if sort_asc { ta.cmp(&tb) } else { tb.cmp(&ta) }
+            }
+            "status" => {
+                let rank_st = |r: &Value| match r["status"].as_str() {
+                    Some("running") => 0u8,
+                    Some("done") => 1,
+                    Some("early_stop") => 2,
+                    _ => 3,
+                };
+                let oa = (rank_st(ra), field(ra, "status"));
+                let ob = (rank_st(rb), field(rb, "status"));
+                if sort_asc { oa.cmp(&ob) } else { ob.cmp(&oa) }
+            }
+            "target" => {
+                let ta = final_score(ra).map(f64::from);
+                let tb = final_score(rb).map(f64::from);
                 match (ta, tb) {
                     (Some(x), Some(y)) => {
-                        if min_goal {
-                            x.total_cmp(&y)
-                        } else {
-                            y.total_cmp(&x)
-                        }
+                        let natural = if min_goal { x.total_cmp(&y) } else { y.total_cmp(&x) };
+                        if sort_asc { natural.reverse() } else { natural }
                     }
                     (Some(_), None) => std::cmp::Ordering::Less,
                     (None, Some(_)) => std::cmp::Ordering::Greater,
                     (None, None) => std::cmp::Ordering::Equal,
                 }
             }
-            2 => rb["latest_steps"]
-                .as_u64()
-                .unwrap_or(0)
-                .cmp(&ra["latest_steps"].as_u64().unwrap_or(0)),
+            "steps" => {
+                let sa = ra["latest_steps"].as_u64().unwrap_or(0);
+                let sb = rb["latest_steps"].as_u64().unwrap_or(0);
+                if sort_asc { sa.cmp(&sb) } else { sb.cmp(&sa) }
+            }
+            "uptime" => {
+                let ua = s.value(ra, "uptime").map(f64::from);
+                let ub = s.value(rb, "uptime").map(f64::from);
+                cmp_opt_f64(ua, ub)
+            }
+            k if k.starts_with("cfg:") => {
+                let ck = &k[4..];
+                let va = cfg_val_str(ra, ck);
+                let vb = cfg_val_str(rb, ck);
+                match (va.parse::<f64>(), vb.parse::<f64>()) {
+                    (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => {
+                        if sort_asc { x.total_cmp(&y) } else { y.total_cmp(&x) }
+                    }
+                    _ => {
+                        if sort_asc { va.cmp(&vb) } else { vb.cmp(&va) }
+                    }
+                }
+            }
             _ => {
-                let sa = s.value(ra, "score").unwrap_or(f32::NEG_INFINITY);
-                let sb = s.value(rb, "score").unwrap_or(f32::NEG_INFINITY);
-                sb.total_cmp(&sa)
+                let sa = s.value(ra, "score").map(f64::from);
+                let sb = s.value(rb, "score").map(f64::from);
+                cmp_opt_f64(sa, sb)
             }
         }
     });
@@ -396,17 +448,9 @@ pub fn leaderboard(s: &State, sweep_key: &str, layer: &mut Vec<El>, w: f32, h: f
                 .absolute(w - 196., 7.),
         )
         .child(
-            action(
-                if s.curves_grid { "Hero" } else { "2×3 Grid" },
-                70.,
-                s.curves_grid,
-            )
-            .on_press(|s: &mut State| {
-                s.curves_grid = !s.curves_grid;
-                s.save_prefs();
-                s.refresh();
-            })
-            .absolute(w - 140., 7.),
+            action("2×3 Grid", 68., false)
+                .on_press(|s: &mut State| s.navigate(2, None, None))
+                .absolute(w - 138., 7.),
         )
         .child(
             action("Overview", 68., false)
@@ -414,19 +458,8 @@ pub fn leaderboard(s: &State, sweep_key: &str, layer: &mut Vec<El>, w: f32, h: f
                 .absolute(w - 66., 7.),
         );
 
-    // Chart scoped to this sweep
     let chart_h = (h * 0.43).clamp(190., 340.);
-    let chart_el = if s.curves_grid {
-        plots::curves_grid(s, &ranked, layer, w, (h - 44.).max(200.))
-    } else {
-        plots::curves_scoped(s, &ranked, layer, w, chart_h, Some(sweep_key))
-    };
-    if s.curves_grid {
-        return el()
-            .size(w, h)
-            .child(bar.absolute(0., 0.))
-            .child(chart_el.absolute(0., 44.));
-    }
+    let chart_el = plots::curves_scoped(s, &ranked, layer, w, chart_h, Some(sweep_key));
 
     // Leaderboard table
     let tbl_y = 44. + chart_h;
@@ -464,45 +497,112 @@ pub fn leaderboard(s: &State, sweep_key: &str, layer: &mut Vec<El>, w: f32, h: f
             .truncate_fade()
             .absolute(114., 13.),
         );
-    for (i, t) in ["Score", "Target", "Steps"].into_iter().enumerate() {
+    for (i, (t, key)) in [("Score", "score"), ("Target", "target"), ("Steps", "steps")]
+        .into_iter()
+        .enumerate()
+    {
+        let active = s.sweep_sort_col == key;
+        let k_s = key.to_owned();
         tbl = tbl.child(
-            link(t, 58., s.sweep_sort == i)
-                .on_press(move |s: &mut State| s.sweep_sort = i)
+            link(t, 58., active)
+                .on_press(move |s: &mut State| {
+                    if s.sweep_sort_col == k_s {
+                        s.sweep_sort_asc = !s.sweep_sort_asc;
+                    } else {
+                        s.sweep_sort_col = k_s.clone();
+                        s.sweep_sort_asc = false;
+                    }
+                })
                 .absolute(w - 196. + i as f32 * 60., 5.),
         );
     }
 
-    // Column header row
+    // Clickable sortable column header row
     let hdr_y = 40.;
     let mut hdr = rect(w, 26., BG, 0.).child(rule(w, 1.).absolute(0., 25.));
     let mut cx = 18.;
-    let cols: &[(&str, f32)] = &[
-        ("#", 38.),
-        ("TRIAL", 74.),
-        ("STATUS", 82.),
-        ("SCORE", 74.),
+    let cols: &[(&str, &str, f32)] = &[
+        ("#", "", 38.),
+        ("TRIAL", "trial", 74.),
+        ("STATUS", "status", 82.),
+        ("SCORE", "score", 74.),
         (
             if sw.metric_name.is_empty() {
                 "TARGET"
             } else {
                 sw.metric_name.as_str()
             },
+            "target",
             84.,
         ),
-        ("STEPS", 74.),
-        ("UPTIME", 72.),
+        ("STEPS", "steps", 74.),
+        ("UPTIME", "uptime", 72.),
     ];
-    for &(name, cw) in cols {
-        hdr = hdr.child(mono(name.to_uppercase(), 10.5, MUTED).w(cw - 6.).truncate_fade().absolute(cx, 6.));
+    for &(name, sort_k, cw) in cols {
+        let active = !sort_k.is_empty() && s.sweep_sort_col == sort_k;
+        let arrow = if active {
+            if s.sweep_sort_asc { " ▴" } else { " ▾" }
+        } else {
+            ""
+        };
+        let txt = format!("{}{arrow}", name.to_uppercase());
+        if sort_k.is_empty() {
+            hdr = hdr.child(mono(txt, 10.5, MUTED).w(cw - 6.).truncate_fade().absolute(cx, 6.));
+        } else {
+            let sk = sort_k.to_owned();
+            hdr = hdr.child(
+                el().size(cw - 4., 22.)
+                    .radius(3.)
+                    .hover_fill(c(RAISED))
+                    .child(
+                        mono(txt, 10.5, if active { PRIMARY } else { MUTED })
+                            .w(cw - 8.)
+                            .truncate_fade()
+                            .absolute(2., 4.),
+                    )
+                    .help(format!("Sort by {name}"))
+                    .on_press(move |s: &mut State| {
+                        if s.sweep_sort_col == sk {
+                            s.sweep_sort_asc = !s.sweep_sort_asc;
+                        } else {
+                            s.sweep_sort_col = sk.clone();
+                            s.sweep_sort_asc = matches!(sk.as_str(), "trial" | "status");
+                        }
+                    })
+                    .absolute(cx - 2., 2.),
+            );
+        }
         cx += cw;
     }
     for k in shown_hps {
+        let sk = format!("cfg:{k}");
+        let active = s.sweep_sort_col == sk;
+        let arrow = if active {
+            if s.sweep_sort_asc { " ▴" } else { " ▾" }
+        } else {
+            ""
+        };
+        let txt = format!("{}{arrow}", short_param(k));
         hdr = hdr.child(
-            mono(short_param(k), 10.5, MUTED)
-                .w(hp_w - 8.)
-                .truncate_fade()
-                .help(k.clone())
-                .absolute(cx, 6.),
+            el().size(hp_w - 4., 22.)
+                .radius(3.)
+                .hover_fill(c(RAISED))
+                .child(
+                    mono(txt, 10.5, if active { PRIMARY } else { MUTED })
+                        .w(hp_w - 10.)
+                        .truncate_fade()
+                        .absolute(2., 4.),
+                )
+                .help(format!("Sort by {k}"))
+                .on_press(move |s: &mut State| {
+                    if s.sweep_sort_col == sk {
+                        s.sweep_sort_asc = !s.sweep_sort_asc;
+                    } else {
+                        s.sweep_sort_col = sk.clone();
+                        s.sweep_sort_asc = false;
+                    }
+                })
+                .absolute(cx - 2., 2.),
         );
         cx += hp_w;
     }

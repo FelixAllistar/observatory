@@ -54,19 +54,15 @@ fn pan_axis(start: Range, full: Range, delta_frac: f32) -> (f32, f32) {
     }
     (lo.max(full.0), hi.min(full.1))
 }
-fn wheel_factor(ev: &rune::WheelEvent) -> f32 {
-    let delta = ev
-        .ticks
-        .filter(|t| *t != 0.0)
-        .unwrap_or(ev.dy / 40.0)
-        .clamp(-4.0, 4.0);
+fn wheel_factor(s: &State, ev: &rune::WheelEvent) -> f32 {
+    let delta = wheel_zoom_steps(s, ev);
     if delta == 0.0 {
         1.0
     } else {
         0.80_f32.powf(delta)
     }
 }
-fn parent_info(r: &Value) -> Option<(String, Option<f32>)> {
+pub fn parent_info(r: &Value) -> Option<(String, Option<f64>)> {
     let raw = field(&r["cfg"], "base.load_model_path").trim();
     if raw.is_empty() || raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("null") {
         return None;
@@ -83,8 +79,7 @@ fn parent_info(r: &Value) -> Option<(String, Option<f32>)> {
         .last()
         .and_then(|f| f.strip_suffix(".bin").or(Some(*f)))
         .and_then(|stem| stem.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|v| v as f32);
+        .filter(|v| v.is_finite() && *v > 0.0);
     Some((parent_id, step))
 }
 #[derive(Clone, Copy)]
@@ -208,11 +203,11 @@ pub fn chart(s: &State, runs: &[usize], layer: &mut Vec<El>, w: f32, h: f32) -> 
                 } else {
                     "Pareto frontier"
                 },
-                132.,
+                128.,
                 s.pareto,
             )
             .on_press(|s: &mut State| s.pareto = !s.pareto)
-            .absolute(504., 14.),
+            .absolute(496., 14.),
         )
         .child(
             link(
@@ -221,17 +216,49 @@ pub fn chart(s: &State, runs: &[usize], layer: &mut Vec<El>, w: f32, h: f32) -> 
                 } else {
                     "Lineage"
                 },
-                86.,
+                82.,
                 s.lineage,
             )
             .on_press(|s: &mut State| s.lineage = !s.lineage)
-            .absolute(638., 14.),
+            .absolute(626., 14.),
+        )
+        .child(
+            pill(
+                if s.constellation_all_env {
+                    "All env"
+                } else {
+                    "Selected"
+                },
+                68.,
+                s.constellation_all_env,
+            )
+            .help("Plot all runs in this environment (default) or only sidebar-selected runs".to_owned())
+            .on_press(|s: &mut State| {
+                s.constellation_all_env = !s.constellation_all_env;
+                s.star_zoom = Zoom::default();
+            })
+            .absolute(708., 17.),
+        )
+        .child(
+            pill(
+                "Cumulative",
+                84.,
+                s.cumulative_lineage,
+            )
+            .help("Add parent checkpoint steps & wall-clock uptime to fine-tune runs".to_owned())
+            .on_press(|s: &mut State| {
+                s.cumulative_lineage = !s.cumulative_lineage;
+                s.star_zoom = Zoom::default();
+                s.curve_zoom = Zoom::default();
+                s.save_prefs();
+            })
+            .absolute(780., 17.),
         );
     if s.star_zoom.is_zoomed() {
         panel = panel.child(
-            link("Reset zoom", 82., true)
+            link("Reset zoom", 80., true)
                 .on_press(|s: &mut State| s.star_zoom = Zoom::default())
-                .absolute(726., 14.),
+                .absolute(868., 14.),
         );
     }
     scatter(s, runs, panel, w, h)
@@ -247,7 +274,7 @@ pub fn curves_scoped(
     height: f32,
     sweep_scope: Option<&str>,
 ) -> El {
-    let mut panel = el().size(width, height);
+    let mut panel = rect(width, height, SURFACE_LOWEST, 0.);
     // Keep Rune's native range input, thumb and focus behavior over a single-point track.
     let mut slider = kit().clone();
     slider.c.layer_03 = c(BG).alpha(0.);
@@ -284,6 +311,17 @@ pub fn curves_scoped(
                 .absolute(split + 301., 20.),
         )
         .child(
+            pill("Cumulative", 84., s.cumulative_lineage)
+                .help("Offset fine-tune runs by parent checkpoint's cumulative steps & wall-clock uptime".to_owned())
+                .on_press(|s: &mut State| {
+                    s.cumulative_lineage = !s.cumulative_lineage;
+                    s.curve_zoom = Zoom::default();
+                    s.star_zoom = Zoom::default();
+                    s.save_prefs();
+                })
+                .absolute(width - 344., 16.),
+        )
+        .child(
             link(
                 if s.grouped {
                     "Group by sweep"
@@ -316,203 +354,314 @@ pub fn curves_scoped(
             })
             .absolute(width - 122., 13.),
         );
-    panel = panel
-        .child(
-            link(
-                if s.same_env { "Same env" } else { "All envs" },
-                74.,
-                s.same_env,
-            )
-            .help("Scope chart to focused run's environment (click to compare all envs)".to_owned())
-            .on_press(|s: &mut State| {
-                s.same_env = !s.same_env;
-                s.curve_zoom = Zoom::default();
-                s.save_prefs();
-            })
-            .absolute(width - 332., 13.),
-        )
-        .child(
-            link(
-                if s.curves_grid { "Hero" } else { "2×3 Grid" },
-                72.,
-                s.curves_grid,
-            )
-            .help("Switch between single Hero chart and synchronized 2×3 multi-metric Curves grid".to_owned())
-            .on_press(|s: &mut State| {
-                s.curves_grid = !s.curves_grid;
-                s.save_prefs();
-                s.refresh();
-            })
-            .absolute(width - 408., 13.),
-        );
     if s.curve_zoom.is_zoomed() {
         panel = panel.child(
             link("Reset zoom", 82., true)
                 .on_press(|s: &mut State| s.curve_zoom = Zoom::default())
-                .absolute(width - 494., 13.),
+                .absolute(width - 436., 13.),
         );
     }
     lines(s, runs, panel, width - L - 30., height, sweep_scope)
 }
 
+fn downsample_pts(pts: &[[f32; 2]], max_pts: usize) -> Vec<[f32; 2]> {
+    if pts.len() <= max_pts || max_pts < 2 {
+        return pts.to_vec();
+    }
+    let last = pts.len() - 1;
+    let mut out = Vec::with_capacity(max_pts);
+    for i in 0..max_pts {
+        let idx = i * last / (max_pts - 1);
+        out.push(pts[idx]);
+    }
+    out
+}
+
+#[derive(Clone, PartialEq)]
+pub struct GridCellKey {
+    metric: String,
+    x: String,
+    env: String,
+    focus: String,
+    baseline: String,
+    ema_bits: u32,
+    same_env: bool,
+    cumulative_lineage: bool,
+    selected_sig: u64,
+    series_gen: u64,
+    cw: f32,
+    ch: f32,
+}
+
+pub struct GridCell {
+    layer: El,
+    xr: Range,
+    yr: Range,
+    focus_val: Option<f32>,
+    focus_color: u32,
+    focus_line: Vec<Sample>,
+}
+
+fn build_grid_cell(s: &State, runs: &[usize], mkey: &str, cw: f32, ch: f32) -> GridCell {
+    let pl = 48.;
+    let pt = 34.;
+    let pw = (cw - pl - 18.).max(60.);
+    let ph = (ch - pt - 26.).max(40.);
+    let f_env = focused_env(s);
+
+    let mut series_list: Vec<(u32, Vec<Sample>, bool)> = Vec::new();
+    for &ri in runs {
+        let r = &s.data.runs[ri];
+        if s.same_env && !f_env.is_empty() && field(r, "env") != f_env {
+            continue;
+        }
+        if let Some(raw) = s
+            .data
+            .series
+            .get(mkey)
+            .and_then(|m| m.get(id(r)))
+            .filter(|v| !v.is_empty())
+        {
+            let mut line = raw.clone();
+            let x_off = s.axis_offset(r, &s.x);
+            if x_off > 0.0 {
+                for p in &mut line {
+                    p[0] += x_off;
+                }
+            }
+            for i in 1..line.len() {
+                line[i][3] += s.ema * (line[i - 1][3] - line[i][3]);
+            }
+            let is_f = id(r) == s.data.focus;
+            series_list.push((s.color(r), line, is_f));
+        }
+    }
+    let ghost = s.baseline.as_deref().and_then(|bh| {
+        let raw = s.data.series.get(mkey)?.get(bh).filter(|v| !v.is_empty())?;
+        let mut line = raw.clone();
+        if let Some(br) = s.data.runs.iter().find(|r| id(r) == bh) {
+            let x_off = s.axis_offset(br, &s.x);
+            if x_off > 0.0 {
+                for p in &mut line {
+                    p[0] += x_off;
+                }
+            }
+        }
+        for i in 1..line.len() {
+            line[i][3] += s.ema * (line[i - 1][3] - line[i][3]);
+        }
+        Some(line)
+    });
+    let focus_entry = series_list
+        .iter()
+        .find(|(_, _, f)| *f)
+        .or_else(|| series_list.first());
+    let focus_val = focus_entry.and_then(|(_, l, _)| l.last().map(|p| p[3]));
+    let focus_color = focus_entry.map(|(col, _, _)| *col).unwrap_or(ICE);
+    let focus_line = focus_entry.map(|(_, l, _)| l.clone()).unwrap_or_default();
+
+    let mut base = el().size(cw, ch);
+    if series_list.is_empty() {
+        return GridCell {
+            layer: base.child(label("No samples", 12., MUTED).absolute(pl + 12., pt + ph * 0.45)),
+            xr: Range(0., 1.),
+            yr: Range(0., 1.),
+            focus_val,
+            focus_color,
+            focus_line,
+        };
+    }
+    let all_pts = series_list
+        .iter()
+        .flat_map(|(_, l, _)| l.iter())
+        .chain(ghost.iter().flat_map(|l| l.iter()));
+    let mut xr = Range::of(all_pts.clone().map(|p| p[0]));
+    if xr.0 > 0. && xr.0 < xr.1 * 0.05 {
+        xr.0 = 0.;
+    }
+    let yr = Range::of(all_pts.map(|p| p[3])).pad();
+    for v in yr.ticks(3.) {
+        let py = pt + ph * (1. - yr.frac(v));
+        base = base
+            .child(el().size(pw, 1.).fill(c(0xffffff).alpha(0.06)).absolute(pl, py))
+            .child(right(num(v), 10., MUTED, pl - 8.).absolute(2., py - 6.));
+    }
+    for v in xr.ticks(3.) {
+        let px = pl + xr.frac(v) * pw;
+        base = base
+            .child(el().size(1., ph).fill(c(0xffffff).alpha(0.05)).absolute(px, pt))
+            .child(
+                el().size(56., 16.)
+                    .center()
+                    .child(mono(num(v), 10., MUTED))
+                    .absolute(px - 28., pt + ph + 4.),
+            );
+    }
+    let bg_cap = if series_list.len() > 20 { 44 } else if series_list.len() > 6 { 64 } else { 96 };
+    let mut shape = Shape::new();
+    if let Some(ref gline) = ghost {
+        let raw_pts: Vec<[f32; 2]> = gline
+            .iter()
+            .map(|p| [xr.frac(p[0]) * pw, (1. - yr.frac(p[3])) * ph])
+            .collect();
+        let gpts = downsample_pts(&raw_pts, 80);
+        for (si, pair) in gpts.windows(2).enumerate() {
+            if si % 2 == 0 {
+                shape = shape.segment(pair[0], pair[1], 1.3, rune::LineCap::Round, c(GOLD).alpha(0.75));
+            }
+        }
+    }
+    for (col, line, is_f) in &series_list {
+        let ink = c(*col).alpha(if *is_f { 1.0 } else { 0.55 });
+        let sw = if *is_f { 2.0 } else { 1.1 };
+        let raw_pts: Vec<[f32; 2]> = line
+            .iter()
+            .map(|p| [xr.frac(p[0]) * pw, (1. - yr.frac(p[3])) * ph])
+            .collect();
+        let pts = downsample_pts(&raw_pts, if *is_f { 110 } else { bg_cap });
+        for pair in pts.windows(2) {
+            shape = shape.segment(pair[0], pair[1], sw, rune::LineCap::Round, ink);
+        }
+    }
+    base = base.child(
+        el().size(pw, ph)
+            .clip_rounded(0.)
+            .child(canvas(shape.view_box(pw, ph)).cache().size(pw, ph))
+            .absolute(pl, pt),
+    );
+    GridCell {
+        layer: base,
+        xr,
+        yr,
+        focus_val,
+        focus_color,
+        focus_line,
+    }
+}
+
 /// Synchronized 2×3 multi-metric Curves grid sharing a single hover crosshair (`SYNC STEP`).
 pub fn curves_grid(s: &State, runs: &[usize], _layer: &mut Vec<El>, width: f32, height: f32) -> El {
-    let hdr_h = 44.;
-    let mut panel = el()
-        .size(width, height)
+    let hdr_h = 38.;
+    let pad = 10.;
+    let gap = 8.;
+    let mut panel = rect(width, height, BG, 0.)
         .child(rect(width, hdr_h, PANEL, 0.).absolute(0., 0.))
         .child(rule(width, 1.).absolute(0., hdr_h - 1.));
     let mut slider = kit().clone();
     slider.c.layer_03 = c(BG).alpha(0.);
     slider.c.bg_accent = c(BG).alpha(0.);
-    let mut x = 16.;
+    let mut x = 14.;
     for t in ["steps", "uptime", "epoch"] {
         panel = panel.child(
-            link(t, 60., s.x == t)
+            link(t, 56., s.x == t)
                 .on_press(move |s: &mut State| s.choose(Menu::XAxis, t.into()))
-                .absolute(x, 6.),
+                .absolute(x, 4.),
         );
-        x += 60.;
+        x += 56.;
     }
     panel = panel
-        .child(rule(1., 18.).absolute(x + 6., 13.))
-        .child(label(format!("EMA {:.2}", s.ema), 12.5, MUTED).absolute(x + 18., 13.))
-        .child(rect(96., 1., 0x354052, 0.).absolute(x + 86., 22.))
-        .child(rect(5. + 86. * s.ema / 0.98, 1., 0xbac8dc, 0.).absolute(x + 86., 22.))
+        .child(rule(1., 18.).absolute(x + 6., 10.))
+        .child(label(format!("EMA {:.2}", s.ema), 12., MUTED).absolute(x + 16., 11.))
+        .child(rect(92., 1., 0x2C3642, 0.).absolute(x + 82., 19.))
+        .child(rect(5. + 82. * s.ema / 0.98, 1., PRIMARY, 0.).absolute(x + 82., 19.))
         .child(
             rune_kit::Slider::new("grid-ema", s.ema)
                 .range(0.0..=0.98)
                 .step(0.01)
-                .width(96.)
+                .width(92.)
                 .control_size(rune_kit::ControlSize::Mini)
                 .on_change(|s: &mut State, v, _| {
                     s.ema = v;
                     s.save_prefs();
                 })
                 .build(&slider)
-                .absolute(x + 86., 14.),
+                .absolute(x + 82., 11.),
         )
         .child(
-            link("Hero", 56., false)
-                .help("Return to Hero chart + full metrics wall".to_owned())
+            pill("Cumulative", 84., s.cumulative_lineage)
+                .help("Offset fine-tune runs by parent checkpoint's cumulative steps & wall-clock uptime".to_owned())
                 .on_press(|s: &mut State| {
-                    s.curves_grid = false;
+                    s.cumulative_lineage = !s.cumulative_lineage;
                     s.save_prefs();
                 })
-                .absolute(width - 306., 6.),
+                .absolute(width - 228., 7.),
         )
         .child(
-            link(
-                if s.same_env { "Same env" } else { "All envs" },
-                74.,
-                s.same_env,
-            )
-            .on_press(|s: &mut State| {
-                s.same_env = !s.same_env;
-                s.save_prefs();
-            })
-            .absolute(width - 246., 6.),
-        )
-        .child(
-            link(
+            pill(
                 if s.grouped {
                     "Group by sweep"
                 } else {
                     "Individual runs"
                 },
                 122.,
-                false,
+                s.grouped,
             )
             .on_press(|s: &mut State| {
                 s.grouped = !s.grouped;
                 s.save_prefs();
             })
-            .absolute(width - 166., 6.),
+            .absolute(width - 136., 7.),
         );
-    if let Some(sx) = s.sync_hover_x {
-        panel = panel.child(
-            mono(format!("SYNC {} {}", s.x.to_uppercase(), num(sx)), 11.5, ICE)
-                .absolute(x + 200., 14.),
-        );
-    }
 
     let metrics = s.grid_metrics();
     let cols = 2usize;
     let rows = 3usize;
-    let cw = width / cols as f32;
-    let ch = ((height - hdr_h) / rows as f32).max(130.);
+    let inner_w = (width - pad * 2.).max(240.);
+    let cw = (inner_w - gap * (cols - 1) as f32) / cols as f32;
+    let ch = ((height - hdr_h - pad * 2. - gap * (rows - 1) as f32) / rows as f32).max(115.);
     let f_env = focused_env(s);
+    let mut cache = s.plots.borrow_mut();
 
     for (idx, mkey) in metrics.iter().take(6).enumerate() {
         let r_i = idx / cols;
         let c_i = idx % cols;
-        let cx = c_i as f32 * cw;
-        let cy = hdr_h + r_i as f32 * ch;
-        let mut cell = rect(cw, ch, BG, 0.)
-            .child(rule(cw, 1.).absolute(0., ch - 1.));
-        if c_i > 0 {
-            cell = cell.child(rule(1., ch).absolute(0., 0.));
-        }
+        let cx = pad + c_i as f32 * (cw + gap);
+        let cy = hdr_h + pad + r_i as f32 * (ch + gap);
         let pl = 48.;
         let pt = 34.;
         let pw = (cw - pl - 18.).max(60.);
         let ph = (ch - pt - 26.).max(40.);
 
-        // Gather curves for this metric
-        let mut series_list: Vec<(String, u32, Vec<Sample>, bool)> = Vec::new();
-        for &ri in runs {
-            let r = &s.data.runs[ri];
-            if s.same_env && !f_env.is_empty() && field(r, "env") != f_env {
-                continue;
-            }
-            if let Some(raw) = s
-                .data
-                .series
-                .get(mkey)
-                .and_then(|m| m.get(id(r)))
-                .filter(|v| !v.is_empty())
-            {
-                let mut line = raw.clone();
-                for i in 1..line.len() {
-                    line[i][3] += s.ema * (line[i - 1][3] - line[i][3]);
-                }
-                let is_f = id(r) == s.data.focus;
-                series_list.push((sweeps::run_display(r), s.color(r), line, is_f));
-            }
-        }
-        // Optional pinned Ghost Baseline curve
-        let ghost = s.baseline.as_deref().and_then(|bh| {
-            let raw = s.data.series.get(mkey)?.get(bh).filter(|v| !v.is_empty())?;
-            let mut line = raw.clone();
-            for i in 1..line.len() {
-                line[i][3] += s.ema * (line[i - 1][3] - line[i][3]);
-            }
-            Some(line)
-        });
+        let gkey = GridCellKey {
+            metric: mkey.clone(),
+            x: s.x.clone(),
+            env: if s.same_env { f_env.to_owned() } else { String::new() },
+            focus: s.data.focus.clone(),
+            baseline: s.baseline.clone().unwrap_or_default(),
+            ema_bits: s.ema.to_bits(),
+            same_env: s.same_env,
+            cumulative_lineage: s.cumulative_lineage,
+            selected_sig: s.index.selected_sig,
+            series_gen: s.metric_gen(mkey),
+            cw,
+            ch,
+        };
+        let slot = cache.grid_cells.entry(mkey.clone()).or_default();
+        let built = slot.get(gkey, || build_grid_cell(s, runs, mkey, cw, ch));
 
-        let focus_val = series_list
-            .iter()
-            .find(|(_, _, _, f)| *f)
-            .or_else(|| series_list.first())
-            .and_then(|(_, _, l, _)| l.last().map(|p| p[3]));
+        let mut cell = el()
+            .size(cw, ch)
+            .radius(6.)
+            .fill(c(SURFACE_LOWEST))
+            .border(1., c(EDGE))
+            .child(built.layer.clone().absolute(0., 0.));
         let mk_click = mkey.clone();
         cell = cell
             .child(
                 mono(mkey, 12., WHITE)
                     .w(cw - 120.)
                     .truncate_fade()
-                    .help("Click metric title to open in full Hero view".to_owned())
+                    .help("Click metric title to open in full Inspect view".to_owned())
                     .on_press(move |s: &mut State| {
-                        s.metric = mk_click.clone();
-                        s.curves_grid = false;
-                        s.save_prefs();
+                        s.pick_metric(mk_click.clone());
+                        s.tab = 1;
                         s.refresh();
                     })
                     .absolute(14., 9.),
             )
             .child(
                 right(
-                    focus_val.map(num).unwrap_or_else(|| "—".into()),
+                    built.focus_val.map(num).unwrap_or_else(|| "—".into()),
                     14.,
                     WHITE,
                     86.,
@@ -520,93 +669,33 @@ pub fn curves_grid(s: &State, runs: &[usize], _layer: &mut Vec<El>, width: f32, 
                 .absolute(cw - 102., 8.),
             );
 
-        if series_list.is_empty() {
-            cell = cell.child(label("No samples", 12., MUTED).absolute(pl + 12., pt + ph * 0.45));
-        } else {
-            let all_pts = series_list
-                .iter()
-                .flat_map(|(_, _, l, _)| l.iter())
-                .chain(ghost.iter().flat_map(|l| l.iter()));
-            let mut xr = Range::of(all_pts.clone().map(|p| p[0]));
-            if xr.0 > 0. && xr.0 < xr.1 * 0.05 {
-                xr.0 = 0.;
-            }
-            let yr = Range::of(all_pts.map(|p| p[3])).pad();
-            // Mini gridlines
-            for v in yr.ticks(3.) {
-                let py = pt + ph * (1. - yr.frac(v));
-                cell = cell
-                    .child(el().size(pw, 1.).fill(c(0xffffff).alpha(0.06)).absolute(pl, py))
-                    .child(right(num(v), 10., MUTED, pl - 8.).absolute(2., py - 6.));
-            }
-            for v in xr.ticks(3.) {
-                let px = pl + xr.frac(v) * pw;
-                cell = cell
-                    .child(el().size(1., ph).fill(c(0xffffff).alpha(0.05)).absolute(px, pt))
-                    .child(
-                        el().size(56., 16.)
-                            .center()
-                            .child(mono(num(v), 10., MUTED))
-                            .absolute(px - 28., pt + ph + 4.),
-                    );
-            }
-            let mut shape = Shape::new();
-            if let Some(ref gline) = ghost {
-                let gpts: Vec<[f32; 2]> = gline
-                    .iter()
-                    .map(|p| [xr.frac(p[0]) * pw, (1. - yr.frac(p[3])) * ph])
-                    .collect();
-                for (si, pair) in gpts.windows(2).enumerate() {
-                    if si % 2 == 0 {
-                        shape = shape.segment(pair[0], pair[1], 1.3, rune::LineCap::Round, c(GOLD).alpha(0.75));
-                    }
-                }
-            }
-            for (_, col, line, is_f) in &series_list {
-                let ink = c(*col).alpha(if *is_f { 1.0 } else { 0.58 });
-                let sw = if *is_f { 2.0 } else { 1.15 };
-                let pts: Vec<[f32; 2]> = line
-                    .iter()
-                    .map(|p| [xr.frac(p[0]) * pw, (1. - yr.frac(p[3])) * ph])
-                    .collect();
-                for pair in pts.windows(2) {
-                    shape = shape.segment(pair[0], pair[1], sw, rune::LineCap::Round, ink);
-                }
-            }
-            cell = cell.child(
-                el().size(pw, ph)
-                    .clip_rounded(0.)
-                    .child(canvas(shape.view_box(pw, ph)).size(pw, ph))
-                    .absolute(pl, pt),
-            );
-            // Synchronized vertical hover line across all 6 charts!
-            if let Some(sx) = s.sync_hover_x {
-                if sx >= xr.0 && sx <= xr.1 {
+        if !built.focus_line.is_empty() {
+            let xr = built.xr;
+            let yr = built.yr;
+            if let Some((h_idx, sx)) = s.grid_hover {
+                if h_idx == idx && sx >= xr.0 && sx <= xr.1 {
                     let hx = xr.frac(sx) * pw;
                     cell = cell.child(rect(1., ph, MUTED, 0.).absolute(pl + hx, pt));
-                    if let Some((_, col, line, _)) = series_list
-                        .iter()
-                        .find(|(_, _, _, f)| *f)
-                        .or_else(|| series_list.first())
-                    {
-                        if let Some(pt_s) = at(line, sx) {
-                            let hy = (1. - yr.frac(pt_s[3])) * ph;
-                            if hy >= 0. && hy <= ph {
-                                cell = cell
-                                    .child(rect(7., 7., *col, 4.).absolute(pl + hx - 3.5, pt + hy - 3.5))
-                                    .child(
-                                        el().size(56., 18.)
-                                            .radius(3.)
-                                            .fill(c(PANEL))
-                                            .border(1., c(EDGE))
-                                            .center()
-                                            .child(mono(num(pt_s[3]), 10.5, WHITE))
-                                            .absolute(
-                                                (pl + hx + 6.).min(pl + pw - 58.),
-                                                (pt + hy - 9.).clamp(pt, pt + ph - 18.),
-                                            ),
-                                    );
-                            }
+                    if let Some(pt_s) = at(&built.focus_line, sx) {
+                        let hy = (1. - yr.frac(pt_s[3])) * ph;
+                        if hy >= 0. && hy <= ph {
+                            cell = cell
+                                .child(
+                                    rect(7., 7., built.focus_color, 4.)
+                                        .absolute(pl + hx - 3.5, pt + hy - 3.5),
+                                )
+                                .child(
+                                    el().size(56., 18.)
+                                        .radius(3.)
+                                        .fill(c(PANEL))
+                                        .border(1., c(EDGE))
+                                        .center()
+                                        .child(mono(num(pt_s[3]), 10.5, WHITE))
+                                        .absolute(
+                                            (pl + hx + 6.).min(pl + pw - 58.),
+                                            (pt + hy - 9.).clamp(pt, pt + ph - 18.),
+                                        ),
+                                );
                         }
                     }
                 }
@@ -618,11 +707,11 @@ pub fn curves_grid(s: &State, runs: &[usize], _layer: &mut Vec<El>, width: f32, 
                     .size(pw, ph)
                     .on_pointer_move_local(move |s: &mut State, p, _| {
                         let frac = (p.x / pw).clamp(0.0, 1.0);
-                        s.sync_hover_x = Some(x0 + (x1 - x0) * frac);
+                        s.grid_hover = Some((idx, x0 + (x1 - x0) * frac));
                     })
-                    .on_hover_change(|s: &mut State, on, _| {
-                        if !on {
-                            s.sync_hover_x = None;
+                    .on_hover_change(move |s: &mut State, on, _| {
+                        if !on && s.grid_hover.is_some_and(|(hi, _)| hi == idx) {
+                            s.grid_hover = None;
                         }
                     })
                     .absolute(pl, pt),
@@ -658,7 +747,7 @@ fn legend(
     }
     panel
 }
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CurveKey {
     metric: String,
     x: String,
@@ -671,6 +760,9 @@ pub struct CurveKey {
     grouped: bool,
     bands: bool,
     same_env: bool,
+    cumulative_lineage: bool,
+    selected_sig: u64,
+    series_gen: u64,
     runs_len: usize,
     width: f32,
     height: f32,
@@ -708,6 +800,12 @@ fn build_curves(s: &State, runs: &[usize], width: f32, height: f32, sweep_scope:
             continue;
         };
         let mut line = raw.clone();
+        let x_off = s.axis_offset(r, &s.x);
+        if x_off > 0.0 {
+            for p in &mut line {
+                p[0] += x_off;
+            }
+        }
         for i in 1..line.len() {
             line[i][3] += s.ema * (line[i - 1][3] - line[i][3]);
         }
@@ -765,12 +863,23 @@ fn build_curves(s: &State, runs: &[usize], width: f32, height: f32, sweep_scope:
     );
     let mut shape = Shape::new();
     let mut hover = vec![];
+    let total_lines: usize = groups.iter().map(|(_, g)| g.len()).sum();
+    let bg_pts = if total_lines > 40 {
+        48
+    } else if total_lines > 16 {
+        72
+    } else if total_lines > 6 {
+        112
+    } else {
+        220
+    };
     for (i, (name, g)) in groups.iter().enumerate() {
         let col = color(i, g[0].0);
         let ink = c(col);
         for (r_val, line) in g {
             let is_focus = !s.grouped && sweep_scope.is_none() && id(r_val) == s.data.focus;
-            let path = line.iter().map(|p| xy(p[0], p[3])).collect::<Vec<_>>();
+            let raw_path = line.iter().map(|p| xy(p[0], p[3])).collect::<Vec<_>>();
+            let path = downsample_pts(&raw_path, if is_focus { 220 } else { bg_pts });
             if path.len() == 1 {
                 let [a, b] = path[0];
                 shape = shape.rounded_rect([a - 3., b - 3., 7., 7.], 3.5, ink)
@@ -872,6 +981,14 @@ fn build_curves(s: &State, runs: &[usize], width: f32, height: f32, sweep_scope:
             .filter(|v| !v.is_empty())
         {
             let mut gline = raw.clone();
+            if let Some(br) = s.data.runs.iter().find(|r| id(r) == bh) {
+                let x_off = s.axis_offset(br, &s.x);
+                if x_off > 0.0 {
+                    for p in &mut gline {
+                        p[0] += x_off;
+                    }
+                }
+            }
             for i in 1..gline.len() {
                 gline[i][3] += s.ema * (gline[i - 1][3] - gline[i][3]);
             }
@@ -894,10 +1011,17 @@ fn build_curves(s: &State, runs: &[usize], width: f32, height: f32, sweep_scope:
     }
     // Checkpoint vertical markers on X = steps
     if s.x == "steps" && !s.data.checkpoints.is_empty() {
+        let focus_off = s
+            .data
+            .runs
+            .iter()
+            .find(|r| id(r) == s.data.focus)
+            .map(|r| s.axis_offset(r, "steps"))
+            .unwrap_or(0.0);
         let ck_col = c(GOLD).alpha(0.32);
         for cp in &s.data.checkpoints {
             if let Some(st) = cp["agent_steps"].as_f64() {
-                let cx_pos = x.frac(st as f32) * width;
+                let cx_pos = x.frac(st as f32 + focus_off) * width;
                 if cx_pos >= 0. && cx_pos <= width {
                     let mut y_cur = 0.0;
                     while y_cur < h {
@@ -951,7 +1075,8 @@ fn lines(
 ) -> El {
     let top = 72.;
     let h = height - top - 79.;
-    let mut cache = s.index.plots.borrow_mut();
+    let mut cache_ref = s.plots.borrow_mut();
+    let cache = &mut *cache_ref;
     let (zx, zy) = s.curve_zoom.key();
     let key = CurveKey {
         metric: s.metric.clone(),
@@ -969,6 +1094,9 @@ fn lines(
         grouped: s.grouped,
         bands: s.bands,
         same_env: s.same_env,
+        cumulative_lineage: s.cumulative_lineage,
+        selected_sig: s.index.selected_sig,
+        series_gen: s.metric_gen(&s.metric),
         runs_len: runs.len(),
         width,
         height,
@@ -977,7 +1105,7 @@ fn lines(
     };
     let plot = cache
         .curves
-        .get(key, || build_curves(s, runs, width, height, sweep_scope));
+        .get(key.clone(), || build_curves(s, runs, width, height, sweep_scope));
     if plot.hover.is_empty() {
         return panel.child(
             label("No samples for this selection", 15., MUTED).absolute(365., top + h / 2.),
@@ -985,38 +1113,45 @@ fn lines(
     }
     panel = panel.child(plot.layer.clone().absolute(0., 0.));
     let x = plot.x;
+    let y = plot.y;
     if let Some([mx, my]) = s.hover {
         let mut hover = plot
             .hover
             .iter()
-            .filter_map(|(name, target, col, series, is_iqr)| {
+            .enumerate()
+            .filter_map(|(si, (name, target, col, series, is_iqr))| {
                 let pt = at(series, x.at(mx / width))?;
-                let py = (1. - plot.y.frac(pt[3])) * h;
-                Some((name, target, *col, series, pt, *is_iqr, (my - py).abs(), py))
+                let py = (1. - y.frac(pt[3])) * h;
+                Some((si, name, target, *col, series, pt, *is_iqr, (my - py).abs(), py))
             })
             .collect::<Vec<_>>();
-        hover.sort_by(|a, b| a.6.total_cmp(&b.6));
-        // Highlight the snapped closest curve sharply on top of the cached base canvas.
-        if let Some((_, _, hcol, hseries, _, _, _, _)) = hover.first() {
+        hover.sort_by(|a, b| a.7.total_cmp(&b.7));
+        // Cache the hovered curve highlight so sliding the mouse along the same curve
+        // reuses the cached GPU canvas with zero per-pixel Shape rebuilds.
+        if let Some(&(hi_idx, _, _, hcol, hseries, _, _, _, _)) = hover.first() {
             if hseries.len() > 1 {
-                let mut hi_shape = Shape::new();
-                let hi_ink = c(*hcol).alpha(1.0);
-                let halo = c(WHITE).alpha(0.32);
-                let hpath: Vec<[f32; 2]> = hseries
-                    .iter()
-                    .map(|p| [x.frac(p[0]) * width, (1. - plot.y.frac(p[3])) * h])
-                    .collect();
-                for pair in hpath.windows(2) {
-                    hi_shape = hi_shape
-                        .segment(pair[0], pair[1], 4.2, rune::LineCap::Round, halo)
-                        .segment(pair[0], pair[1], 2.2, rune::LineCap::Round, hi_ink);
-                }
-                panel = panel.child(
-                    el().size(width, h)
-                        .clip_rounded(0.)
-                        .child(canvas(hi_shape.view_box(width, h)).size(width, h))
-                        .absolute(L, top),
-                );
+                let hi_el = cache
+                    .curve_hi
+                    .get((key, hi_idx), || {
+                        let mut hi_shape = Shape::new();
+                        let hi_ink = c(hcol).alpha(1.0);
+                        let halo = c(WHITE).alpha(0.30);
+                        let raw_hpath: Vec<[f32; 2]> = hseries
+                            .iter()
+                            .map(|p| [x.frac(p[0]) * width, (1. - y.frac(p[3])) * h])
+                            .collect();
+                        let hpath = downsample_pts(&raw_hpath, 140);
+                        for pair in hpath.windows(2) {
+                            hi_shape = hi_shape
+                                .segment(pair[0], pair[1], 4.0, rune::LineCap::Round, halo)
+                                .segment(pair[0], pair[1], 2.2, rune::LineCap::Round, hi_ink);
+                        }
+                        el().size(width, h)
+                            .clip_rounded(0.)
+                            .child(canvas(hi_shape.view_box(width, h)).cache().size(width, h))
+                    })
+                    .clone();
+                panel = panel.child(hi_el.absolute(L, top));
             }
         }
         // Clamp tooltip row count so it never overflows behind Overview's lower panels.
@@ -1037,7 +1172,7 @@ fn lines(
                     .absolute(10., 26.),
             );
         panel = panel.child(rect(1., h, MUTED, 0.).absolute(L + mx, top));
-        for (i, (name, _target, col, _series, pt, is_iqr, _, py)) in
+        for (i, (_, name, _target, col, _series, pt, is_iqr, _, py)) in
             hover.iter().take(rows_n).enumerate()
         {
             let closest = i == 0;
@@ -1106,17 +1241,8 @@ fn lines(
                 }
             })
             .on_wheel(move |s: &mut State, ev, tx| {
-                // Horizontal tilt-wheel (ev.dx) or Shift+wheel pans the zoomed X-axis left/right!
-                let horiz = if ev.dx.abs() > ev.dy.abs() && ev.dx != 0.0 {
-                    Some(ev.dx)
-                } else if ev.mods.shift && ev.dy != 0.0 {
-                    Some(ev.dy)
-                } else {
-                    None
-                };
-                if let Some(dx) = horiz {
+                if let Some(dx) = wheel_hpan_px(s, &ev) {
                     let ranges = s
-                        .index
                         .plots
                         .borrow()
                         .curves
@@ -1124,19 +1250,18 @@ fn lines(
                         .map(|p| (p.x, p.full_x));
                     if let Some((cur, full)) = ranges {
                         if s.curve_zoom.is_zoomed() {
-                            s.curve_zoom.x = Some(pan_axis(cur, full, -dx / width));
+                            s.curve_zoom.x = Some(pan_axis(cur, full, dx / width));
                             tx.instant();
                             return true;
                         }
                     }
                     return false;
                 }
-                let factor = wheel_factor(&ev);
+                let factor = wheel_factor(s, &ev);
                 if factor == 1.0 {
                     return false;
                 }
                 let ranges = s
-                    .index
                     .plots
                     .borrow()
                     .curves
@@ -1154,7 +1279,6 @@ fn lines(
                 if d.phase == rune::Phase::Down {
                     if s.curve_zoom.is_zoomed() {
                         s.curve_pan = s
-                            .index
                             .plots
                             .borrow()
                             .curves
@@ -1168,7 +1292,7 @@ fn lines(
                     let moved = (d.x - d.start_x).hypot(d.y - d.start_y);
                     let slop = if s.curve_zoom.is_zoomed() { 6.0 } else { 10.0 };
                     if moved <= slop {
-                        let target = s.index.plots.borrow().curves.current().and_then(|p| {
+                        let target = s.plots.borrow().curves.current().and_then(|p| {
                             let x_val = p.x.at(d.start_x / width);
                             p.hover
                                 .iter()
@@ -1197,7 +1321,7 @@ fn lines(
                     return;
                 }
                 if let Some((lo, hi)) = s.curve_pan {
-                    let full = s.index.plots.borrow().curves.current().map(|p| p.full_x);
+                    let full = s.plots.borrow().curves.current().map(|p| p.full_x);
                     if let Some(full) = full {
                         s.curve_zoom.x = Some(pan_axis(Range(lo, hi), full, (d.x - d.start_x) / width));
                         tx.instant();
@@ -1233,10 +1357,13 @@ pub type StarKey = (
     [String; 4],
     bool,
     bool,
+    bool,
     f32,
     f32,
     Option<[u32; 2]>,
     Option<[u32; 2]>,
+    u64,
+    u64,
 );
 pub struct Stars {
     layer: El,
@@ -1272,7 +1399,7 @@ fn build_stars(s: &State, runs: &[usize], w: f32, height: f32) -> Stars {
         .iter()
         .filter_map(|&idx| {
             let r = &s.data.runs[idx];
-            Some((s.value(r, kx)?, s.value(r, ky)?, idx))
+            Some((s.plot_value(r, kx)?, s.plot_value(r, ky)?, idx))
         })
         .collect::<Vec<_>>();
     let full_x = Range::of(points.iter().map(|p| p.0)).pad();
@@ -1331,7 +1458,7 @@ fn build_stars(s: &State, runs: &[usize], w: f32, height: f32) -> Stars {
     }
     let front = frontier(&points);
     let end = w - if s.pareto { 144. } else { 14. };
-    panel = legend(panel, 21., 812., end, true, items.into_iter());
+    panel = legend(panel, 21., 956., end, true, items.into_iter());
     let mut shape = Shape::new();
     // Build parent -> child lineage edges from cfg.base.load_model_path
     let mut by_run_id: std::collections::HashMap<(&str, &str), usize> = Default::default();
@@ -1402,11 +1529,11 @@ fn build_stars(s: &State, runs: &[usize], w: f32, height: f32) -> Stars {
         let r = &s.data.runs[idx];
         let [a, b] = xy(i);
         let rad = if kz == "fixed" {
-            5.
+            4.2
         } else {
             s.value(r, kz)
-                .map(|v| 4. + 2.5 * sizes.frac(v))
-                .unwrap_or(5.)
+                .map(|v| 3.2 + 2.2 * sizes.frac(v))
+                .unwrap_or(4.2)
         };
         let ink = if categorical {
             c(categories[&attr(r, kc)])
@@ -1423,12 +1550,15 @@ fn build_stars(s: &State, runs: &[usize], w: f32, height: f32) -> Stars {
         coords.push((a, b, idx));
         inks.push(ink);
         by_hash.insert(id(r).to_owned(), i);
-        for j in (0..=6).rev() {
-            let radius = rad + j as f32 * 1.5;
+        for (radius, alpha) in [
+            (rad + 4.8, 0.045),
+            (rad + 2.0, 0.11),
+            (rad, 1.0),
+        ] {
             shape = shape.rounded_rect(
                 [a - radius, b - radius, 2. * radius, 2. * radius],
                 radius,
-                if j == 0 { ink } else { ink.alpha(0.027) },
+                if alpha >= 1.0 { ink } else { ink.alpha(alpha) },
             );
         }
     }
@@ -1459,10 +1589,29 @@ fn build_stars(s: &State, runs: &[usize], w: f32, height: f32) -> Stars {
 fn scatter(s: &State, runs: &[usize], mut panel: El, w: f32, height: f32) -> El {
     let width = w - L - 32.;
     let h = height - TOP - 92.;
-    let mut cache = s.index.plots.borrow_mut();
+    let mut cache_ref = s.plots.borrow_mut();
+    let cache = &mut *cache_ref;
     let (zx, zy) = s.star_zoom.key();
-    let key = (s.axes.clone(), s.pareto, s.lineage, w, height, zx, zy);
-    let stars = cache.stars.get(key, || build_stars(s, runs, w, height));
+    let runs_sig = if s.constellation_all_env {
+        s.index.visible_sig
+    } else {
+        s.index.selected_sig
+    };
+    let key = (
+        s.axes.clone(),
+        s.pareto,
+        s.lineage,
+        s.cumulative_lineage,
+        w,
+        height,
+        zx,
+        zy,
+        runs_sig,
+        s.runs_gen,
+    );
+    let stars = cache
+        .stars
+        .get(key.clone(), || build_stars(s, runs, w, height));
     if stars.coords.is_empty() {
         return panel
             .child(label("No runs with both axis values", 15., MUTED).absolute(364., 320.));
@@ -1488,36 +1637,27 @@ fn scatter(s: &State, runs: &[usize], mut panel: El, w: f32, height: f32) -> El 
             }
         })
         .on_wheel(move |s: &mut State, ev, tx| {
-            let horiz = if ev.dx.abs() > ev.dy.abs() && ev.dx != 0.0 {
-                Some(ev.dx)
-            } else if ev.mods.shift && ev.dy != 0.0 {
-                Some(ev.dy)
-            } else {
-                None
-            };
-            if let Some(dx) = horiz {
+            if let Some(dx) = wheel_hpan_px(s, &ev) {
                 if s.star_zoom.is_zoomed() {
                     let ranges = s
-                        .index
                         .plots
                         .borrow()
                         .stars
                         .current()
                         .map(|st| (st.x, st.full_x));
                     if let Some((cx, fx)) = ranges {
-                        s.star_zoom.x = Some(pan_axis(cx, fx, -dx / width));
+                        s.star_zoom.x = Some(pan_axis(cx, fx, dx / width));
                         tx.instant();
                         return true;
                     }
                 }
                 return false;
             }
-            let factor = wheel_factor(&ev);
+            let factor = wheel_factor(s, &ev);
             if factor == 1.0 {
                 return false;
             }
             let ranges = s
-                .index
                 .plots
                 .borrow()
                 .stars
@@ -1535,7 +1675,6 @@ fn scatter(s: &State, runs: &[usize], mut panel: El, w: f32, height: f32) -> El 
         .on_drag(move |s: &mut State, d, tx| {
             if d.phase == rune::Phase::Down {
                 s.star_pan = s
-                    .index
                     .plots
                     .borrow()
                     .stars
@@ -1547,7 +1686,7 @@ fn scatter(s: &State, runs: &[usize], mut panel: El, w: f32, height: f32) -> El 
                 s.star_pan = None;
                 let moved = (d.x - d.start_x).hypot(d.y - d.start_y);
                 if moved <= 4.0 {
-                    let idx = s.index.plots.borrow().stars.current().and_then(|stars| {
+                    let idx = s.plots.borrow().stars.current().and_then(|stars| {
                         let i = nearest(&stars.coords, d.x, d.y)?;
                         (nearest(&stars.coords, d.start_x, d.start_y) == Some(i))
                             .then_some(stars.coords[i].2)
@@ -1565,7 +1704,6 @@ fn scatter(s: &State, runs: &[usize], mut panel: El, w: f32, height: f32) -> El 
             if s.star_zoom.is_zoomed() {
                 if let Some((x0, x1, y0, y1)) = s.star_pan {
                     let full = s
-                        .index
                         .plots
                         .borrow()
                         .stars
@@ -1580,12 +1718,22 @@ fn scatter(s: &State, runs: &[usize], mut panel: El, w: f32, height: f32) -> El 
             }
         })
         .on_double_press(|s: &mut State| {
-            if s.star_zoom.is_zoomed() {
+            let target_hash = s.hover.and_then(|[hx, hy]| {
+                s.plots.borrow().stars.current().and_then(|stars| {
+                    let i = nearest(&stars.coords, hx, hy)?;
+                    let idx = stars.coords[i].2;
+                    s.data.runs.get(idx).map(|r| id(r).to_owned())
+                })
+            });
+            if let Some(hash) = target_hash {
+                s.tab = 1;
+                s.select_single_run(&hash, true);
+            } else if s.star_zoom.is_zoomed() {
                 s.star_zoom = Zoom::default();
             }
         });
     let lineage_tag = parent_info(r).map(|(pid, step)| match step {
-        Some(st) => format!("{pid} @ {}", num(st)),
+        Some(st) => format!("{pid} @ {}", num(st as f32)),
         None => pid,
     });
     if hovered.is_some() {
@@ -1595,44 +1743,66 @@ fn scatter(s: &State, runs: &[usize], mut panel: El, w: f32, height: f32) -> El 
             .map(|t| format!("   from: {t}"))
             .unwrap_or_default();
         overlay = overlay.help(format!(
-            "{}   {}: {}   {}: {}{from}",
+            "{}   {}: {}   {}: {}{from}   (double-click to inspect)",
             field(r, "run_id"),
             field_name(kx),
-            num(s.value(r, kx).unwrap()),
+            num(s.plot_value(r, kx).unwrap_or_default()),
             field_name(ky),
-            num(s.value(r, ky).unwrap())
+            num(s.plot_value(r, ky).unwrap_or_default())
         ));
     }
     panel = panel.child(stars.layer.clone().absolute(0., 0.));
+    let star_ink = stars.ink[inspect];
     if s.lineage && !stars.edges.is_empty() {
-        let mut hi = Shape::new();
-        let hi_col = c(ICE).alpha(0.85);
-        for &(p_i, c_i) in &stars.edges {
-            if p_i == inspect || c_i == inspect {
-                let (ax, ay, _) = stars.coords[p_i];
-                let (bx, by, _) = stars.coords[c_i];
-                let dx = bx - ax;
-                let dy = by - ay;
-                let len = (dx * dx + dy * dy).sqrt();
-                if len >= 14.0 {
-                    let (ux, uy) = (dx / len, dy / len);
-                    let start = [ax + ux * 7.0, ay + uy * 7.0];
-                    let tip = [bx - ux * 8.0, by - uy * 8.0];
-                    let wing = 6.5;
-                    let perp = [-uy * 3.2, ux * 3.2];
-                    hi = hi
-                        .segment(start, tip, 1.8, rune::LineCap::Round, hi_col)
-                        .segment(tip, [tip[0] - ux * wing + perp[0], tip[1] - uy * wing + perp[1]], 1.8, rune::LineCap::Round, hi_col)
-                        .segment(tip, [tip[0] - ux * wing - perp[0], tip[1] - uy * wing - perp[1]], 1.8, rune::LineCap::Round, hi_col);
+        let hi_opt = cache
+            .star_hi
+            .get((key, inspect), || {
+                let mut hi = Shape::new();
+                let mut any = false;
+                let hi_col = c(ICE).alpha(0.85);
+                for &(p_i, c_i) in &stars.edges {
+                    if p_i == inspect || c_i == inspect {
+                        let (ax, ay, _) = stars.coords[p_i];
+                        let (bx, by, _) = stars.coords[c_i];
+                        let dx = bx - ax;
+                        let dy = by - ay;
+                        let len = (dx * dx + dy * dy).sqrt();
+                        if len >= 14.0 {
+                            any = true;
+                            let (ux, uy) = (dx / len, dy / len);
+                            let start = [ax + ux * 7.0, ay + uy * 7.0];
+                            let tip = [bx - ux * 8.0, by - uy * 8.0];
+                            let wing = 6.5;
+                            let perp = [-uy * 3.2, ux * 3.2];
+                            hi = hi
+                                .segment(start, tip, 1.8, rune::LineCap::Round, hi_col)
+                                .segment(
+                                    tip,
+                                    [tip[0] - ux * wing + perp[0], tip[1] - uy * wing + perp[1]],
+                                    1.8,
+                                    rune::LineCap::Round,
+                                    hi_col,
+                                )
+                                .segment(
+                                    tip,
+                                    [tip[0] - ux * wing - perp[0], tip[1] - uy * wing - perp[1]],
+                                    1.8,
+                                    rune::LineCap::Round,
+                                    hi_col,
+                                );
+                        }
+                    }
                 }
-            }
+                any.then(|| {
+                    el().size(width, h)
+                        .clip_rounded(0.)
+                        .child(canvas(hi.view_box(width, h)).cache().size(width, h))
+                })
+            })
+            .clone();
+        if let Some(hi_el) = hi_opt {
+            panel = panel.child(hi_el.absolute(L, TOP));
         }
-        panel = panel.child(
-            el().size(width, h)
-                .clip_rounded(0.)
-                .child(canvas(hi.view_box(width, h)).size(width, h))
-                .absolute(L, TOP),
-        );
     }
     let show_ring = a >= -14. && a <= width + 14. && b >= -14. && b <= h + 14.;
     if show_ring {
@@ -1640,7 +1810,7 @@ fn scatter(s: &State, runs: &[usize], mut panel: El, w: f32, height: f32) -> El 
             .child(
                 el().size(28., 28.)
                     .radius(14.)
-                    .border(1., stars.ink[inspect])
+                    .border(1., star_ink)
                     .absolute(L + a - 14., TOP + b - 14.),
             )
             .child(label(short(field(r, "run_id"), 19), 13., WHITE).absolute(tx, TOP + b - 9.));
@@ -1651,13 +1821,25 @@ fn scatter(s: &State, runs: &[usize], mut panel: El, w: f32, height: f32) -> El 
         .child(rule(w, 1.))
         .child(mono(short(field(r, "run_id"), 18), 12.5, WHITE).absolute(20., 14.));
     let mut px = 177.;
+    let loff = s.lineage_offset(r);
+    let raw_up = s.value(r, "uptime").unwrap_or_default();
+    let tot_up = raw_up + loff.uptime;
+    let raw_st = s.value(r, "steps").unwrap_or_default();
+    let tot_st = raw_st + loff.steps;
+    let cost_s = if loff.uptime > 0.0 {
+        format!("{}s (+{}s)", num(tot_up), num(raw_up))
+    } else {
+        format!("{}s", num(tot_up))
+    };
+    let steps_s = if loff.steps > 0.0 {
+        format!("{} (+{})", num(tot_st), num(raw_st))
+    } else {
+        num(tot_st)
+    };
     let mut values = vec![
         ("Score", s.score(r)),
-        (
-            "Cost",
-            format!("{}s", num(s.value(r, "uptime").unwrap_or_default())),
-        ),
-        ("Steps", num(s.value(r, "steps").unwrap_or_default())),
+        ("Cost", cost_s),
+        ("Steps", steps_s),
         ("Box", field(r, "box").into()),
     ];
     if let Some(tag) = lineage_tag {

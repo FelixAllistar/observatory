@@ -460,6 +460,7 @@ pub fn dispatch(
         || path == "/ingest/puf1"
         || path == "/api/boxes/add"
         || path == "/api/boxes/remove"
+        || path == "/api/experiments/update"
     let act: Action = if needs_admin { .Admin } else { .Read }
     if role == .None {
         return reply_err(401)
@@ -549,6 +550,34 @@ pub fn dispatch(
             }
         }
         return reply_json(200, "", "{}")
+    }
+    if method == "POST" && path == "/api/experiments/update" {
+        let eid = json_str_field(body, "id").trim()
+        if !safe_key(eid) {
+            return reply_err(400)
+        }
+        let hyp = json_str_field(body, "hypothesis")
+        let res = json_str_field(body, "result")
+        let st = json_str_field(body, "status").trim()
+        let note = json_str_field(body, "note").trim()
+        let args: Vec<str> = ["exp", "update", eid]
+        if !hyp.is_empty() {
+            args.push("--hypothesis")
+            args.push(hyp)
+        }
+        if !res.is_empty() {
+            args.push("--result")
+            args.push(res)
+        }
+        if !st.is_empty() && safe_key(st) {
+            args.push("--status")
+            args.push(st)
+        }
+        if !note.is_empty() {
+            args.push("--note")
+            args.push(note)
+        }
+        return run_puffertel_cli(cfg.home, args)
     }
     if method == "GET" && path == "/api/series" {
         let runs_q = q.lookup("runs") ?? ""
