@@ -436,10 +436,10 @@ fn build_grid_cell(s: &State, runs: &[usize], mkey: &str, cw: f32, ch: f32) -> G
             series_list.push((s.color(r), line, is_f));
         }
     }
-    let ghost = s.baseline.as_deref().and_then(|bh| {
-        let raw = s.data.series.get(mkey)?.get(bh).filter(|v| !v.is_empty())?;
+    let ghost = s.effective_baseline().and_then(|bh| {
+        let raw = s.data.series.get(mkey)?.get(&bh).filter(|v| !v.is_empty())?;
         let mut line = raw.clone();
-        if let Some(br) = s.data.runs.iter().find(|r| id(r) == bh) {
+        if let Some(br) = s.data.runs.iter().find(|r| id(r) == bh.as_str()) {
             let x_off = s.axis_offset(br, &s.x);
             if x_off > 0.0 {
                 for p in &mut line {
@@ -456,7 +456,14 @@ fn build_grid_cell(s: &State, runs: &[usize], mkey: &str, cw: f32, ch: f32) -> G
         .iter()
         .find(|(_, _, f)| *f)
         .or_else(|| series_list.first());
-    let focus_val = focus_entry.and_then(|(_, l, _)| l.last().map(|p| p[3]));
+    // Use the exact un-averaged single-source readout (matches Sidebar, Vitals, and Metrics wall)
+    let focus_val = s
+        .data
+        .runs
+        .iter()
+        .find(|r| id(r) == s.data.focus)
+        .and_then(|r| s.value(r, mkey))
+        .or_else(|| focus_entry.and_then(|(_, l, _)| l.last().map(|p| p[3])));
     let focus_color = focus_entry.map(|(col, _, _)| *col).unwrap_or(ICE);
     let focus_line = focus_entry.map(|(_, l, _)| l.clone()).unwrap_or_default();
 
@@ -627,7 +634,7 @@ pub fn curves_grid(s: &State, runs: &[usize], _layer: &mut Vec<El>, width: f32, 
             x: s.x.clone(),
             env: if s.same_env { f_env.to_owned() } else { String::new() },
             focus: s.data.focus.clone(),
-            baseline: s.baseline.clone().unwrap_or_default(),
+            baseline: s.effective_baseline().unwrap_or_default(),
             ema_bits: s.ema.to_bits(),
             same_env: s.same_env,
             cumulative_lineage: s.cumulative_lineage,
@@ -971,17 +978,17 @@ fn build_curves(s: &State, runs: &[usize], width: f32, height: f32, sweep_scope:
         };
         hover.push((disp_name, target, col, samples, is_iqr));
     }
-    // Pinned Ghost Baseline overlay (dashed amber line)
-    if let Some(bh) = s.baseline.as_deref() {
+    // Pinned Ghost Baseline overlay (dashed amber line — from ViewSpec IR or Pin button)
+    if let Some(bh) = s.effective_baseline() {
         if let Some(raw) = s
             .data
             .series
             .get(&s.metric)
-            .and_then(|m| m.get(bh))
+            .and_then(|m| m.get(&bh))
             .filter(|v| !v.is_empty())
         {
             let mut gline = raw.clone();
-            if let Some(br) = s.data.runs.iter().find(|r| id(r) == bh) {
+            if let Some(br) = s.data.runs.iter().find(|r| id(r) == bh.as_str()) {
                 let x_off = s.axis_offset(br, &s.x);
                 if x_off > 0.0 {
                     for p in &mut gline {
@@ -1003,13 +1010,13 @@ fn build_curves(s: &State, runs: &[usize], width: f32, height: f32, sweep_scope:
                 .data
                 .runs
                 .iter()
-                .find(|r| id(r) == bh)
+                .find(|r| id(r) == bh.as_str())
                 .map(|r| format!("Ghost ({})", short(&sweeps::run_display(r), 12)))
                 .unwrap_or_else(|| "Ghost baseline".into());
-            hover.push((b_label, Some(bh.to_owned()), GOLD, gline, false));
+            hover.push((b_label, Some(bh), GOLD, gline, false));
         }
     }
-    // Checkpoint vertical markers on X = steps
+    // Checkpoint vertical dashed guidelines on X = steps (clickable badges render above the plot hit layer)
     if s.x == "steps" && !s.data.checkpoints.is_empty() {
         let focus_off = s
             .data
@@ -1034,15 +1041,6 @@ fn build_curves(s: &State, runs: &[usize], width: f32, height: f32, sweep_scope:
                         );
                         y_cur += 8.0;
                     }
-                    panel = panel.child(
-                        el().size(32., 14.)
-                            .radius(2.)
-                            .fill(c(0x231d12))
-                            .border(1., c(GOLD).alpha(0.5))
-                            .center()
-                            .child(mono("CKPT", 8.5, GOLD))
-                            .absolute(L + cx_pos - 16., top + 2.),
-                    );
                 }
             }
         }
@@ -1088,7 +1086,7 @@ fn lines(
             String::new()
         },
         focus: s.data.focus.clone(),
-        baseline: s.baseline.clone().unwrap_or_default(),
+        baseline: s.effective_baseline().unwrap_or_default(),
         ckpt_n: s.data.checkpoints.len(),
         ema_bits: s.ema.to_bits(),
         grouped: s.grouped,
@@ -1231,7 +1229,7 @@ fn lines(
             tip_y,
         ));
     }
-    panel.child(
+    panel = panel.child(
         el().key("plot")
             .size(width, h)
             .on_pointer_move_local(|s: &mut State, p, _| s.hover = Some([p.x, p.y]))
@@ -1334,7 +1332,53 @@ fn lines(
                 }
             })
             .absolute(L, top),
-    )
+    );
+    // Clickable CKPT pills rendered above the plot hit layer so clicking jumps to Checkpoints
+    if s.x == "steps" && !s.data.checkpoints.is_empty() {
+        let focus_off = s
+            .data
+            .runs
+            .iter()
+            .find(|r| id(r) == s.data.focus)
+            .map(|r| s.axis_offset(r, "steps"))
+            .unwrap_or(0.0);
+        let mut last_badge_x = -100.0_f32;
+        for (ci, cp) in s.data.checkpoints.iter().enumerate() {
+            if let Some(st) = cp["agent_steps"].as_f64() {
+                let abs_st = st as f32 + focus_off;
+                let cx_pos = x.frac(abs_st) * width;
+                if cx_pos >= 16. && cx_pos <= width - 16. && (cx_pos - last_badge_x).abs() >= 36. {
+                    last_badge_x = cx_pos;
+                    let fname = field(cp, "path")
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or("checkpoint");
+                    let tag = field(cp, "tag");
+                    let tip = format!(
+                        "{fname} · {} · {} steps — click to open Checkpoints",
+                        if tag.is_empty() { "ckpt" } else { tag },
+                        num(abs_st)
+                    );
+                    panel = panel.child(
+                        el().key(format!("ckpt-badge-{ci}"))
+                            .size(34., 16.)
+                            .radius(3.)
+                            .fill(c(0x231d12))
+                            .border(1., c(GOLD).alpha(0.65))
+                            .hover_fill(c(0x362b17))
+                            .center()
+                            .help(tip)
+                            .child(mono("CKPT", 8.5, GOLD))
+                            .on_press(|s: &mut State| {
+                                s.navigate(5, None, None);
+                            })
+                            .absolute(L + cx_pos - 17., top + 2.),
+                    );
+                }
+            }
+        }
+    }
+    panel
 }
 fn frontier<T: Copy>(p: &[(f32, f32, T)]) -> Vec<usize> {
     let mut order: Vec<_> = (0..p.len()).collect();

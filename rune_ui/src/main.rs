@@ -311,6 +311,8 @@ struct State {
     menu: Option<Menu>,
     ctx_menu: Option<ContextMenu>,
     boxes_open: bool,
+    alerts_open: bool,
+    dismissed_hist_drops: bool,
     box_name: TextEdit,
     box_host: TextEdit,
     box_port: TextEdit,
@@ -435,6 +437,8 @@ impl State {
             menu: None,
             ctx_menu: None,
             boxes_open: false,
+            alerts_open: false,
+            dismissed_hist_drops: false,
             box_name: TextEdit::new(""),
             box_host: TextEdit::new(""),
             box_port: TextEdit::new("22"),
@@ -570,11 +574,36 @@ impl State {
             Vec::new()
         };
         let selection = self.selection.clone();
+        let baseline = self.baseline.clone();
+        let prev_view = self
+            .data
+            .runs
+            .iter()
+            .find(|r| id(r) == f)
+            .map(|r| {
+                (
+                    field(r, "env").to_owned(),
+                    field(r, "run_id").to_owned(),
+                    self.data.view_spec.clone(),
+                )
+            });
         let previous =
             (poll && tab < 4 && self.error.is_empty()).then(|| self.data.snapshot.clone());
         async move {
-            hub.load(tab, active_env, x, m, a, f, grid, selection, previous)
-                .await
+            hub.load(
+                tab,
+                active_env,
+                x,
+                m,
+                a,
+                f,
+                grid,
+                baseline,
+                prev_view,
+                selection,
+                previous,
+            )
+            .await
         }
     }
     fn accept(&mut self, result: Result<Option<Data>>) -> bool {
@@ -701,6 +730,21 @@ impl State {
                 if self.data.focus != d.focus {
                     self.eval.reset();
                 }
+                let old_spec_base = self
+                    .data
+                    .view_spec
+                    .as_ref()
+                    .and_then(|v| v["baseline"].as_str())
+                    .map(str::to_owned);
+                let new_spec_base = d
+                    .view_spec
+                    .as_ref()
+                    .and_then(|v| v["baseline"].as_str())
+                    .map(str::to_owned);
+                if new_spec_base.is_some() && new_spec_base != old_spec_base {
+                    // Agent hot-reloaded ViewSpec `"baseline"` -> adopt it live!
+                    self.baseline = None;
+                }
                 if let Some(vs) = d.view_spec.clone() {
                     if let Some(fr) = d.runs.iter().find(|r| id(r) == d.focus) {
                         self.view_cache.insert(
@@ -808,9 +852,9 @@ impl State {
         if let Some(vs) = self.view_cache.get(&vkey).cloned() {
             self.data.view_spec = Some(vs);
         }
-        let need_view = !self.view_cache.contains_key(&vkey);
+        let need_view = true;
         let wall_key = (self.x.clone(), hash.to_owned());
-        // Always refresh running runs so live metrics never show stale cached values!
+        // Always refresh running runs (and check live ViewSpec hot-reload!)
         if !is_running && self.loaded_walls.contains(&wall_key) && !need_view {
             self.wall_loading = None;
             return;
@@ -829,11 +873,27 @@ impl State {
                     s.wall_loading = None;
                 }
                 match res {
-                    Ok((rh, rx, cols, vs)) => {
+                    Ok((rh, rx, cols, vs, cks)) => {
                         if let Some(v) = vs {
+                            let old_sb = s
+                                .data
+                                .view_spec
+                                .as_ref()
+                                .and_then(|ov| ov["baseline"].as_str())
+                                .map(str::to_owned);
+                            let new_sb = v["baseline"].as_str().map(str::to_owned);
                             s.view_cache.insert((env_name, run_id, rh.clone()), v.clone());
                             if s.data.focus == rh {
                                 s.data.view_spec = Some(v);
+                                if new_sb.is_some() && new_sb != old_sb {
+                                    s.baseline = None;
+                                    s.refresh();
+                                }
+                            }
+                        }
+                        if let Some(ck_list) = cks {
+                            if s.data.focus == rh {
+                                s.data.checkpoints = ck_list;
                             }
                         }
                         if rx == s.x {
@@ -1265,9 +1325,38 @@ impl State {
     fn focus_sweep(&mut self, sweep_key: &str) {
         self.open_sweep(sweep_key);
     }
+    fn resolve_run_ref(&self, tok: &str) -> Option<String> {
+        let t = tok.trim();
+        if t.is_empty() {
+            return None;
+        }
+        self.data
+            .runs
+            .iter()
+            .find(|r| {
+                id(r) == t
+                    || field(r, "run_id") == t
+                    || (t.len() >= 6
+                        && t.bytes().all(|b| b.is_ascii_hexdigit())
+                        && id(r).starts_with(t))
+            })
+            .map(|r| id(r).to_owned())
+    }
+    fn effective_baseline(&self) -> Option<String> {
+        match self.baseline.as_deref() {
+            Some("") => None, // explicitly unpinned over spec
+            Some(b) => self.resolve_run_ref(b),
+            None => self
+                .data
+                .view_spec
+                .as_ref()
+                .and_then(|v| v["baseline"].as_str())
+                .and_then(|b| self.resolve_run_ref(b)),
+        }
+    }
     fn toggle_baseline(&mut self, hash: &str) {
-        if self.baseline.as_deref() == Some(hash) {
-            self.baseline = None;
+        if self.effective_baseline().as_deref() == Some(hash) {
+            self.baseline = Some(String::new());
         } else {
             self.baseline = Some(hash.to_owned());
             self.selection.excluded.remove(hash);
@@ -1373,7 +1462,7 @@ impl State {
         }
         let number = |key: &str| r[key].as_f64().map(|v| v as f32);
         match k {
-            "steps" => return number("latest_steps"),
+            "steps" | "agent_steps" | "learner_steps" => return number("latest_steps"),
             "uptime" => return number("latest_uptime"),
             "epoch" => return number("latest_epoch"),
             "SPS" => {
@@ -1594,7 +1683,163 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.boxes_open {
         frame = frame.child(boxes_overlay(s, w, h));
     }
+    if s.alerts_open {
+        frame = frame.child(alerts_overlay(s, w, h));
+    }
     frame
+}
+
+fn alerts_overlay(s: &State, w: f32, h: f32) -> El {
+    let pw = 540.;
+    let items = &s.index.alerts;
+    let rules_n = s
+        .data
+        .view_spec
+        .as_ref()
+        .and_then(|v| v["alerts"].as_array())
+        .map_or(0, Vec::len);
+    let list_h = (items.len().max(1) as f32 * 44.).clamp(72., 280.);
+    let ph = 132. + list_h + (rules_n.min(4) as f32 * 20.);
+    let px = (w - pw - 20.).max(16.);
+    let py = 46.;
+    let mut panel = el()
+        .size(pw, ph)
+        .fill(c(PANEL))
+        .border(1., c(EDGE))
+        .radius(6.)
+        .on_press(|_: &mut State| {})
+        .child(label("Alerts & Telemetry Drops", 14.5, WHITE).absolute(16., 13.))
+        .child(
+            mono(
+                format!(
+                    "{} active · {} historical",
+                    s.index.active_alerts,
+                    items.len().saturating_sub(s.index.active_alerts)
+                ),
+                11.,
+                MUTED,
+            )
+            .absolute(196., 15.),
+        )
+        .child(rule(pw, 1.).absolute(0., 42.));
+
+    let mut bx = pw - 12.;
+    bx -= 54.;
+    panel = panel.child(
+        pill("Close", 54., false)
+            .on_press(|s: &mut State| s.alerts_open = false)
+            .absolute(bx, 9.),
+    );
+    if s.index.hist_drops > 0 {
+        bx -= 130.;
+        let lbl = if s.dismissed_hist_drops {
+            "Show hist badge"
+        } else {
+            "Hide hist badge"
+        };
+        panel = panel.child(
+            pill(lbl, 124., false)
+                .on_press(|s: &mut State| s.dismissed_hist_drops = !s.dismissed_hist_drops)
+                .absolute(bx, 9.),
+        );
+    }
+
+    if items.is_empty() {
+        panel = panel.child(
+            label("All clear — no active alerts or telemetry drops.", 12.5, MINT).absolute(16., 60.),
+        );
+    } else {
+        let mut rows = scroll("alerts-list", pw - 2., list_h);
+        for (i, a) in items.iter().enumerate() {
+            let col = match a.severity.as_str() {
+                "error" => ROSE,
+                "warn" => GOLD,
+                _ => MUTED,
+            };
+            let rh = a.run_hash.clone();
+            let row = el()
+                .key(format!("alert-{i}"))
+                .size(pw - 2., 44.)
+                .hover_fill(c(RAISED))
+                .child(rect(6., 6., col, 3.).absolute(16., 18.))
+                .child(
+                    mono(&a.title, 12., if a.active { WHITE } else { 0xC4CFDE })
+                        .w(190.)
+                        .truncate_fade()
+                        .absolute(30., 7.),
+                )
+                .child(
+                    mono(format!("{} · {}", a.env, a.run_id), 11., PRIMARY)
+                        .w(pw - 245.)
+                        .truncate_fade()
+                        .absolute(226., 7.),
+                )
+                .child(
+                    mono(&a.detail, 10.5, MUTED)
+                        .w(pw - 50.)
+                        .truncate_fade()
+                        .absolute(30., 24.),
+                )
+                .child(rule(pw - 28., 1.).absolute(14., 43.))
+                .on_press(move |s: &mut State| {
+                    s.alerts_open = false;
+                    s.tab = 1;
+                    s.select_single_run(&rh, true);
+                });
+            rows = rows.child(row);
+        }
+        panel = panel.child(rows.absolute(1., 44.));
+    }
+
+    let fy = 48. + list_h;
+    panel = panel
+        .child(rule(pw, 1.).absolute(0., fy))
+        .child(
+            mono("VIEWSPEC IR ALERT RULES", 9.5, MUTED).absolute(16., fy + 10.),
+        );
+    if let Some(arr) = s
+        .data
+        .view_spec
+        .as_ref()
+        .and_then(|v| v["alerts"].as_array())
+    {
+        for (ri, r) in arr.iter().take(4).enumerate() {
+            let lbl = field(r, "label");
+            let m = field(r, "metric");
+            let op = field(r, "op");
+            let thr = r["threshold"].as_f64().unwrap_or(0.0) as f32;
+            let sev = field(r, "severity");
+            panel = panel.child(
+                mono(
+                    format!("• {}  ({} {} {})  [{}]", lbl, m, op, num(thr), sev),
+                    11.,
+                    if sev == "error" { ROSE } else { GOLD },
+                )
+                .w(pw - 32.)
+                .truncate_fade()
+                .absolute(16., fy + 28. + ri as f32 * 20.),
+            );
+        }
+        if arr.is_empty() {
+            panel = panel.child(
+                label("No IR alert rules in current ViewSpec JSON.", 11.5, MUTED)
+                    .absolute(16., fy + 28.),
+            );
+        }
+    } else {
+        panel = panel.child(
+            label("Add an `\"alerts\": [...]` array in ~/.config/puffertel/views/global.json or envs/<env>.json.", 11., MUTED)
+                .w(pw - 32.)
+                .truncate_fade()
+                .absolute(16., fy + 28.),
+        );
+    }
+
+    el().size(w, h)
+        .fill(c(0x000000).alpha(0.45))
+        .on_press(|s: &mut State| s.alerts_open = false)
+        .child(panel.absolute(px, py))
+        .absolute(0., 0.)
 }
 
 fn boxes_overlay(s: &State, w: f32, h: f32) -> El {

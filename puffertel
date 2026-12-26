@@ -315,6 +315,11 @@ def make_spec(name, env_scope, kpis, grid_metrics):
         "scope": env_scope,
         "sidebar_metric": "env/score",
         "grid_metrics": grid_metrics,
+        "alerts": [
+            {"id": "low_sps", "label": "Low SPS", "metric": "SPS", "op": "<", "threshold": 150000, "severity": "warn", "only_active": True},
+            {"id": "entropy_collapse", "label": "Entropy Collapse", "metric": "loss/entropy", "op": "<", "threshold": 0.05, "severity": "error", "only_active": True},
+            {"id": "value_spike", "label": "Value Loss Spike", "metric": "loss/value", "op": ">", "threshold": 10.0, "severity": "warn", "only_active": True},
+        ],
         "pages": {
             "home": {
                 "type": "col",
@@ -420,11 +425,46 @@ PY
                 cp -f "$src" "$dest"
                 echo "Installed ViewSpec -> $dest"
                 ;;
+            baseline)
+                scope=${3:-}; ref=${4:-}
+                [[ -n $scope && -n $ref ]] || { echo "Usage: puffertel view baseline <global|env:NAME|run:ID> <run_id_or_hash|none>" >&2; exit 2; }
+                if [[ $scope == global ]]; then
+                    dest="$views/global.json"
+                elif [[ $scope == env:* ]]; then
+                    dest="$views/envs/${scope#env:}.json"
+                elif [[ $scope == run:* ]]; then
+                    dest="$views/runs/${scope#run:}.json"
+                else
+                    echo "Scope must be global, env:<name>, or run:<id>" >&2; exit 2
+                fi
+                python3 - "$dest" "$views/global.json" "$ref" <<'PY'
+import json, os, sys
+dest, fallback, ref = sys.argv[1], sys.argv[2], sys.argv[3].strip()
+if os.path.exists(dest):
+    obj = json.load(open(dest))
+elif os.path.exists(fallback):
+    obj = json.load(open(fallback))
+else:
+    obj = {"schemaVersion": 2}
+if ref.lower() in ("none", "clear", "off", "-"):
+    obj.pop("baseline", None)
+    msg = f"Cleared Ghost Baseline in {dest}"
+else:
+    obj["baseline"] = ref
+    msg = f"Set Ghost Baseline -> {ref} in {dest} (hot-reloads live in Observatory)"
+os.makedirs(os.path.dirname(dest), exist_ok=True)
+tmp = dest + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(obj, f, indent=2)
+os.replace(tmp, dest)
+print(msg)
+PY
+                ;;
             list)
                 find "$views" -type f -name '*.json' | sort
                 ;;
             *)
-                echo "Usage: puffertel view init | list | set <global|env:NAME|run:ID> <file.json>" >&2
+                echo "Usage: puffertel view init | list | set <scope> <file.json> | baseline <global|env:NAME|run:ID> <run_id_or_hash|none>" >&2
                 ;;
         esac
         ;;

@@ -230,9 +230,16 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
                 .absolute(w - 84., 10.),
             );
         }
+        let cur_val = s
+            .data
+            .runs
+            .iter()
+            .find(|r| id(r) == s.data.focus)
+            .and_then(|r| s.value(r, key))
+            .unwrap_or(last[3]);
         let spark_y = (h - 42.).max(26.);
         tile = tile
-            .child(mono(format!("{}{unit}", num(last[3])), 19., WHITE).absolute(14., (h - 32.).max(30.)))
+            .child(mono(format!("{}{unit}", num(cur_val)), 19., WHITE).absolute(14., (h - 32.).max(30.)))
             .child(spark(&smooth, sw, spark_col).absolute(w - sw - 12., spark_y));
         if min_v.is_finite() && max_v.is_finite() {
             let range_txt = format!("↓{}  ↑{}", num(min_v), num(max_v));
@@ -243,7 +250,7 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
                 )
                 .help(format!(
                     "{key}: cur {}{unit}  ·  min {}{unit}  ·  max {}{unit}",
-                    num(last[3]),
+                    num(cur_val),
                     num(min_v),
                     num(max_v)
                 ));
@@ -485,7 +492,8 @@ pub fn vitals_strip(s: &State, w: f32) -> El {
         sx += kl + vl + 16.;
     }
 
-    let is_base = s.baseline.as_deref() == Some(s.data.focus.as_str());
+    let eff_base = s.effective_baseline();
+    let is_base = eff_base.as_deref() == Some(s.data.focus.as_str());
     let focus_h = s.data.focus.clone();
     bar = bar.child(
         pill(
@@ -632,6 +640,14 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
             let mut cache = s.plots.borrow_mut();
             let slot = cache.tiles.entry(key.clone()).or_default();
             let loading = s.wall_loading.as_deref() == Some(s.data.focus.as_str());
+            let cur_bits = s
+                .data
+                .runs
+                .iter()
+                .find(|r| id(r) == s.data.focus)
+                .and_then(|r| s.value(r, key))
+                .map(f32::to_bits)
+                .unwrap_or(0);
             let spec = (
                 s.data.focus.clone(),
                 width,
@@ -642,6 +658,7 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
                 drop_target,
                 loading,
                 s.metric_gen(key),
+                cur_bits,
             );
             let cell = slot.get(spec, || {
                 let line = data

@@ -169,6 +169,7 @@ pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
                 .child(mono(live_txt, 11.5, live_col).absolute(20., 5.))
                 .on_press(|s: &mut State| {
                     s.boxes_open = !s.boxes_open;
+                    s.alerts_open = false;
                     s.box_msg.clear();
                     if s.boxes_open {
                         s.refresh();
@@ -184,18 +185,60 @@ pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
         );
 
         let mut cursor_x = live_x - 8.;
-        if s.index.drops > 0 {
-            let drop_txt = format!("⚠ {} drops", s.index.drops);
-            let drop_w = drop_txt.len() as f32 * 6.8 + 16.;
+        let active_n = s.index.active_alerts;
+        let show_hist = !s.dismissed_hist_drops && s.index.hist_drops > 0;
+        let has_any = active_n > 0 || show_hist || !s.index.alerts.is_empty();
+        if active_n > 0 || show_hist {
+            let (badge_txt, fill_col, border_col, txt_col) = if active_n > 0 {
+                (
+                    format!("⚠ {} alert{}", active_n, if active_n == 1 { "" } else { "s" }),
+                    0x3B1B1E,
+                    0x5E2C30,
+                    ROSE,
+                )
+            } else {
+                (
+                    format!("{} hist drop{}", s.index.hist_drops, if s.index.hist_drops == 1 { "" } else { "s" }),
+                    PANEL,
+                    EDGE,
+                    MUTED,
+                )
+            };
+            let drop_w = badge_txt.len() as f32 * 6.8 + 18.;
             cursor_x -= drop_w;
             bar = bar.child(
                 el().size(drop_w, 24.)
                     .no_window_drag()
                     .radius(4.)
-                    .fill(c(0x3B1B1E))
-                    .border(1., c(0x5E2C30))
-                    .help("Telemetry frames dropped due to backpressure".to_owned())
-                    .child(mono(drop_txt, 11.5, ROSE).absolute(8., 5.))
+                    .fill(c(fill_col))
+                    .border(1., c(border_col))
+                    .hover_fill(c(if active_n > 0 { 0x4E2327 } else { RAISED }))
+                    .help("Click to inspect active IR alerts and telemetry drops".to_owned())
+                    .child(mono(badge_txt, 11.5, txt_col).absolute(9., 5.))
+                    .on_press(|s: &mut State| {
+                        s.alerts_open = !s.alerts_open;
+                        s.boxes_open = false;
+                    })
+                    .absolute(cursor_x, 9.),
+            );
+            cursor_x -= 10.;
+        } else if has_any {
+            let badge_txt = "Alerts";
+            let drop_w = 58.;
+            cursor_x -= drop_w;
+            bar = bar.child(
+                el().size(drop_w, 24.)
+                    .no_window_drag()
+                    .radius(4.)
+                    .fill(c(PANEL))
+                    .border(1., c(EDGE))
+                    .hover_fill(c(RAISED))
+                    .help("Click to view ViewSpec IR alert rules & historical drops".to_owned())
+                    .child(mono(badge_txt, 11., MUTED).absolute(9., 5.))
+                    .on_press(|s: &mut State| {
+                        s.alerts_open = !s.alerts_open;
+                        s.boxes_open = false;
+                    })
                     .absolute(cursor_x, 9.),
             );
             cursor_x -= 10.;

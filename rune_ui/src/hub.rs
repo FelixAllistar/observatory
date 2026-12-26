@@ -404,7 +404,7 @@ impl Hub {
         env_name: String,
         run_id: String,
         need_view: bool,
-    ) -> Result<(String, String, BTreeMap<String, Vec<Sample>>, Option<Value>)> {
+    ) -> Result<(String, String, BTreeMap<String, Vec<Sample>>, Option<Value>, Option<Vec<Value>>)> {
         let path = format!("/api/run_series?run={}&x={x}&buckets=48", encode(&hash));
         let cols = decode_run_series(&self.get(&path).await?)?;
         let view_spec = if need_view {
@@ -421,7 +421,12 @@ impl Hub {
         } else {
             None
         };
-        Ok((hash, x, cols, view_spec))
+        let checkpoints = self
+            .json(&format!("/api/checkpoints?run={}", encode(&hash)))
+            .await
+            .ok()
+            .and_then(|v| v["checkpoints"].as_array().cloned());
+        Ok((hash, x, cols, view_spec, checkpoints))
     }
     pub async fn load(
         &self,
@@ -432,6 +437,8 @@ impl Hub {
         axes: [String; 4],
         focus: String,
         grid_metrics: Vec<String>,
+        baseline: Option<String>,
+        prev_view: Option<(String, String, Option<Value>)>,
         selection: super::Selection,
         previous: Option<std::sync::Arc<[u8]>>,
     ) -> Result<Option<Data>> {
@@ -439,7 +446,30 @@ impl Hub {
         // counts, latest axes, live scores, and statuses.
         let bytes = self.get("/api/runs").await?;
         if previous.as_deref() == Some(&bytes) {
-            return Ok(None);
+            // Even if /api/runs didn't change, hot-reload ViewSpec JSON changes (e.g.
+            // an agent updating a run's note banner, alert rules, or Ghost Baseline).
+            let mut view_changed = false;
+            if let Some((env_n, run_id, old_vs)) = prev_view {
+                if !focus.is_empty() {
+                    let vpath = format!(
+                        "/api/view?env={}&run={}&hash={}",
+                        encode(&env_n),
+                        encode(&run_id),
+                        encode(&focus)
+                    );
+                    let cur_vs = self
+                        .json(&vpath)
+                        .await
+                        .ok()
+                        .filter(|v| v["root"].is_object() || v["pages"].is_object());
+                    if cur_vs != old_vs {
+                        view_changed = true;
+                    }
+                }
+            }
+            if !view_changed {
+                return Ok(None);
+            }
         }
         let mut response: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let mut runs = std::mem::take(response["runs"].as_array_mut().ok_or("Invalid runs")?);
@@ -496,15 +526,7 @@ impl Hub {
                 })
                 .then_with(|| id(a).cmp(id(b)))
         });
-        let boxes = if !box_list.is_empty() {
-            box_list.len()
-        } else {
-            runs.iter()
-                .map(|r| field(r, "box"))
-                .filter(|b| !b.is_empty() && *b != "local")
-                .collect::<BTreeSet<_>>()
-                .len()
-        };
+        let boxes = if boxes_known { box_list.len() } else { 0 };
         let scope = active_env.as_deref();
         let keys = runs
             .iter()
@@ -649,13 +671,39 @@ impl Hub {
                 }
             }
         }
+        // Resolve effective Ghost Baseline (ViewSpec IR `"baseline"` or manual pin)
+        // so its series is always fetched even when unselected in the sidebar!
+        let resolve_hash = |tok: &str| -> Option<String> {
+            let t = tok.trim();
+            if t.is_empty() {
+                return None;
+            }
+            runs.iter()
+                .find(|r| {
+                    id(r) == t
+                        || field(r, "run_id") == t
+                        || (t.len() >= 6
+                            && t.bytes().all(|b| b.is_ascii_hexdigit())
+                            && id(r).starts_with(t))
+                })
+                .map(|r| id(r).to_owned())
+        };
+        let eff_baseline: Option<String> = baseline
+            .as_deref()
+            .and_then(resolve_hash)
+            .or_else(|| {
+                data.view_spec
+                    .as_ref()
+                    .and_then(|v| v["baseline"].as_str())
+                    .and_then(resolve_hash)
+            });
         let grid_set: BTreeSet<&str> = grid_metrics.iter().map(String::as_str).collect();
         for &key in &keys {
             let hero = tab == 1 && scope.is_some() && key == metric;
             let in_grid = tab == 2 && scope.is_some() && grid_set.contains(key);
             let ov_score = (tab == 0 || scope.is_none()) && key == score_key;
             let axis = tab == 3 && scope.is_some() && axes.iter().any(|a| a == key) && key != score_key;
-            let (hashes, buckets) = if hero {
+            let (mut hashes, buckets): (Vec<&str>, usize) = if hero {
                 (selected.iter().map(|r| id(r)).collect(), 512)
             } else if in_grid {
                 (selected.iter().map(|r| id(r)).collect(), 256)
@@ -669,6 +717,16 @@ impl Hub {
             } else {
                 continue;
             };
+            if hero || in_grid {
+                if let Some(ref bh) = eff_baseline {
+                    if let Some(br) = runs.iter().find(|r| id(r) == bh.as_str()) {
+                        let bh_ref = id(br);
+                        if !hashes.contains(&bh_ref) {
+                            hashes.push(bh_ref);
+                        }
+                    }
+                }
+            }
             if key == score_key {
                 for hash in &hashes {
                     missing.remove(hash);
