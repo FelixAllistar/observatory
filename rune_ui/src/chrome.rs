@@ -20,11 +20,10 @@ pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
                 .absolute(12., 9.),
         )
         .child(
-            label("Observatory", 15.5, WHITE)
-                .font(TextStyle::new(15.5, 600.))
+            display("Observatory", 16., WHITE)
                 .no_window_drag()
                 .on_press(|s: &mut State| s.enter_home())
-                .absolute(42., 11.),
+                .absolute(42., 10.),
         );
 
     if !s.auth {

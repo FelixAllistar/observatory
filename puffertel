@@ -1211,6 +1211,168 @@ else:
     sys.exit(1)
 PY
         ;;
+    compact)
+        was_running=0
+        if alive "$state/server.pid"; then
+            was_running=1
+            stop
+        fi
+        "$bin" --compact --data-dir "$data"
+        if [[ $was_running -eq 1 ]]; then
+            start
+        fi
+        ;;
+    launch)
+        shift
+        python3 - "$boxes" "$@" <<'PY'
+import argparse, os, shlex, subprocess, sys
+boxes_path = sys.argv[1]
+p = argparse.ArgumentParser(prog="puffertel launch")
+p.add_argument("box", help="Configured box name from `puffertel boxes`")
+p.add_argument("--cmd", required=True, help="Remote shell command to run inside remote workdir")
+p.add_argument("--workdir", default="", help="Remote working directory (defaults to parent of remote PUF dir)")
+p.add_argument("--config", default="", help="Optional local .ini config file to upload before launching")
+p.add_argument("--remote-config", default="", help="Remote destination path for --config")
+p.add_argument("--name", default="puf_train", help="Detached session/log tag name")
+args = p.parse_args(sys.argv[2:])
+
+uri = key = ""
+if os.path.exists(boxes_path):
+    for ln in open(boxes_path):
+        parts = ln.strip().split()
+        if len(parts) >= 2 and parts[0] == args.box:
+            uri = parts[1]
+            key = parts[2] if len(parts) >= 3 else ""
+            break
+if not uri.startswith("ssh://"):
+    sys.exit(f"Box '{args.box}' not found in {boxes_path}. Add it first with `puffertel add-box`.")
+
+rest = uri[len("ssh://"):]
+slash = rest.find("/")
+host_port = rest[:slash]
+remote_puf = rest[slash:]
+host, port = host_port.rsplit(":", 1) if ":" in host_port else (host_port, "22")
+workdir = args.workdir or os.path.dirname(os.path.dirname(remote_puf.rstrip("/"))) or "/workspace"
+
+ssh_base = [
+    "-oBatchMode=yes", "-oConnectTimeout=10",
+    "-oControlMaster=auto", "-oControlPath=/tmp/puf_ssh_%C", "-oControlPersist=120",
+]
+if key:
+    ssh_base += ["-i", os.path.expanduser(key)]
+
+if args.config:
+    if not os.path.isfile(args.config):
+        sys.exit(f"Local config not found: {args.config}")
+    rcfg = args.remote_config or f"{workdir}/{os.path.basename(args.config)}"
+    scp_cmd = ["scp", *ssh_base, "-P", port, args.config, f"{host}:{rcfg}"]
+    subprocess.run(scp_cmd, check=True)
+    print(f"Uploaded config -> {args.box}:{rcfg}")
+
+log_file = f"/tmp/{args.name}.log"
+remote_script = (
+    f"cd {shlex.quote(workdir)} && "
+    f"nohup bash -lc {shlex.quote(args.cmd)} > {shlex.quote(log_file)} 2>&1 < /dev/null & "
+    f"echo $!"
+)
+ssh_cmd = ["ssh", *ssh_base, "-p", port, host, remote_script]
+out = subprocess.check_output(ssh_cmd, text=True).strip()
+print(f"Launched on {args.box} (PID {out}, workdir={workdir}, log={log_file})")
+PY
+        ;;
+    export)
+        shift
+        python3 - "$url" "$token" "$data" "$@" <<'PY'
+import argparse, csv, json, os, shutil, sys, time, urllib.request
+url, token, data_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+p = argparse.ArgumentParser(prog="puffertel export")
+p.add_argument("--env", default="", help="Filter export to one environment (e.g. craftax)")
+p.add_argument("--out", default="", help="Output directory (defaults to ./observatory_export_<ts>)")
+args = p.parse_args(sys.argv[4:])
+
+ts = time.strftime("%Y%m%d_%H%M%S")
+out_dir = os.path.abspath(args.out or f"observatory_export_{args.env or 'all'}_{ts}")
+os.makedirs(out_dir, exist_ok=True)
+
+def get_json(path):
+    req = urllib.request.Request(f"{url}{path}")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read())
+
+runs = get_json("/api/runs").get("runs", [])
+exps = get_json("/api/experiments").get("experiments", [])
+if args.env:
+    runs = [r for r in runs if r.get("env") == args.env]
+    exps = [e for e in exps if e.get("env") == args.env]
+
+with open(os.path.join(out_dir, "experiments.json"), "w") as f:
+    json.dump({"experiments": exps}, f, indent=2)
+
+# Runs summary CSV
+csv_path = os.path.join(out_dir, "runs_summary.csv")
+with open(csv_path, "w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow(["run_hash", "run_id", "env", "box", "status", "latest_steps", "latest_uptime", "latest_score", "latest_sps", "load_model_path"])
+    for r in runs:
+        w.writerow([
+            r.get("run_hash", ""), r.get("run_id", ""), r.get("env", ""), r.get("box", ""),
+            r.get("status", ""), r.get("latest_steps", 0), r.get("latest_uptime", 0),
+            r.get("latest_score", ""), r.get("latest_sps", ""),
+            r.get("cfg", {}).get("base.load_model_path", ""),
+        ])
+
+# Copy attached autopsy reports for matching runs
+rep_src = os.path.join(data_dir, "reports")
+rep_out = os.path.join(out_dir, "reports")
+copied_reps = 0
+if os.path.isdir(rep_src):
+    keys = {r.get("run_id", "") for r in runs} | {r.get("run_hash", "") for r in runs} | {r.get("run_hash", "")[:8] for r in runs}
+    for fn in sorted(os.listdir(rep_src)):
+        stem = os.path.splitext(fn)[0]
+        if not args.env or stem in keys:
+            os.makedirs(rep_out, exist_ok=True)
+            shutil.copy2(os.path.join(rep_src, fn), os.path.join(rep_out, fn))
+            copied_reps += 1
+
+# Generate reproducible README.md with Mermaid DAG & Top Runs table
+md = [f"# Observatory Research Bundle ({args.env or 'all envs'})", "", f"Exported: `{time.strftime('%Y-%m-%d %H:%M:%S')}` · Runs: **{len(runs)}** · Experiments: **{len(exps)}** · Reports: **{copied_reps}**", ""]
+if exps:
+    md += ["## Experiment DAG", "", "```mermaid", "flowchart LR"]
+    ids = {e["id"] for e in exps}
+    for e in exps:
+        eid = e["id"]
+        safe = "".join(c if c.isalnum() or c == "_" else "_" for c in eid)
+        lbl = (e.get("title") or eid).replace('"', "'")
+        st = e.get("status", "")
+        md.append(f'  {safe}["{lbl} ({st})"]')
+    for e in exps:
+        par = e.get("parent", "")
+        if par in ids:
+            sp = "".join(c if c.isalnum() or c == "_" else "_" for c in par)
+            sc = "".join(c if c.isalnum() or c == "_" else "_" for c in e["id"])
+            diff = ", ".join(f"{k}={v}" for k, v in (e.get("diff") or {}).items())
+            if diff:
+                md.append(f'  {sp} -->|"{diff}"| {sc}')
+            else:
+                md.append(f"  {sp} --> {sc}")
+    md += ["```", ""]
+
+top = sorted([r for r in runs if isinstance(r.get("latest_score"), (int, float))], key=lambda r: r["latest_score"], reverse=True)[:20]
+if top:
+    md += ["## Top Runs", "", "| Run ID | Env | Status | Score | Steps | Uptime (s) |", "|---|---|---|---:|---:|---:|"]
+    for r in top:
+        md.append(f"| `{r['run_id']}` | {r.get('env','')} | {r.get('status','')} | {r['latest_score']:.2f} | {r.get('latest_steps',0):,} | {r.get('latest_uptime',0):.0f} |")
+    md.append("")
+
+with open(os.path.join(out_dir, "README.md"), "w") as f:
+    f.write("\n".join(md))
+
+print(f"Exported bundle -> {out_dir}")
+print(f"  README.md, experiments.json ({len(exps)} nodes), runs_summary.csv ({len(runs)} runs), {copied_reps} report(s)")
+PY
+        ;;
     token)
         printf 'Admin token %s\nRead link %s/auth/login?token=%s\n' "$token" "$url" "$read"
         ;;
@@ -1233,7 +1395,7 @@ PY
         exec "$bin" "$@"
         ;;
     *)
-        echo "puffertel start|stop|status|logs|demo|clear-demo|delete-run|gui|rune|build-win|web|boxes|view|exp|report|query|config|token|share"
+        echo "puffertel start|stop|status|logs|compact|launch|export|demo|clear-demo|delete-run|gui|rune|build-win|web|boxes|view|exp|report|query|config|token|share"
         echo "puffertel add-box NAME USER@HOST PORT /REMOTE/PUF [KEY] | remove-box NAME"
         echo "puffertel --agent HUB_URL --box NAME --puf-dir DIR --admin-token TOKEN"
         ;;

@@ -19,7 +19,7 @@ mod viewspec;
 mod wall;
 
 use hub::*;
-use rune::{Align, Cycle, DotCycle, DotCycleDot, text_input};
+use rune::{Align, Cycle, DotCycle, DotCycleDot, Family, text_input};
 use rune::{
     App, AppHandle, AppSpec, Color, Cx, El, ScrollSpec, SecretInput, Shape, TextEdit, canvas, col,
     el, secret_input, text, tok::TextStyle,
@@ -27,6 +27,10 @@ use rune::{
 use serde_json::Value;
 use std::collections::BTreeSet;
 use theme::*;
+
+const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/InstrumentSans.ttf");
+const FONT_MONO: &[u8] = include_bytes!("../assets/fonts/SourceCodePro.ttf");
+const FONT_DISPLAY: &[u8] = include_bytes!("../assets/fonts/WixMadeforDisplay.ttf");
 
 // Observatory Precision dark palette
 const SURFACE_LOWEST: u32 = 0x070B0F;
@@ -74,11 +78,78 @@ fn label(t: impl ToString, n: f32, color: u32) -> El {
         .color(c(color))
         .single_line()
 }
+fn display(t: impl ToString, n: f32, color: u32) -> El {
+    text(t.to_string())
+        .font(
+            TextStyle::new(n, 600.)
+                .family(Family::Named("Wix Madefor Display"))
+                .tracking(-0.25),
+        )
+        .color(c(color))
+        .single_line()
+}
 fn mono(t: impl ToString, n: f32, color: u32) -> El {
-    label(t, n, color).font(TextStyle::new(n, 500.).mono())
+    text(t.to_string())
+        .font(TextStyle::new(n, 500.).mono().features("'tnum' 1"))
+        .color(c(color))
+        .single_line()
+}
+fn prose(t: impl ToString, n: f32, color: u32, w: f32) -> El {
+    text(t.to_string())
+        .font(TextStyle::new(n, 400.).lh((n * 1.44).round()))
+        .color(c(color))
+        .w(w)
+        .wrap()
+}
+fn mono_wrap(t: impl ToString, n: f32, color: u32, w: f32) -> El {
+    text(t.to_string())
+        .font(
+            TextStyle::new(n, 500.)
+                .mono()
+                .features("'tnum' 1")
+                .lh((n * 1.46).round()),
+        )
+        .color(c(color))
+        .w(w)
+        .wrap()
+}
+fn wrap_lines(s: &str, max_chars: usize) -> usize {
+    let cap = max_chars.max(12);
+    let mut total = 0usize;
+    for raw in s.split('\n') {
+        if raw.trim().is_empty() {
+            total += 1;
+            continue;
+        }
+        let mut lines = 1usize;
+        let mut cur = 0usize;
+        for word in raw.split_whitespace() {
+            let wlen = word.chars().count();
+            if cur == 0 {
+                if wlen > cap {
+                    lines += (wlen - 1) / cap;
+                    cur = ((wlen - 1) % cap) + 1;
+                } else {
+                    cur = wlen;
+                }
+            } else if cur + 1 + wlen <= cap {
+                cur += 1 + wlen;
+            } else {
+                lines += 1;
+                if wlen > cap {
+                    lines += (wlen - 1) / cap;
+                    cur = ((wlen - 1) % cap) + 1;
+                } else {
+                    cur = wlen;
+                }
+            }
+        }
+        total += lines;
+    }
+    total.max(1)
 }
 fn title(t: &str) -> El {
-    label(t, 22., WHITE).font(TextStyle::new(22., 600.))
+    display(t, 20., WHITE)
 }
 fn short(t: &str, n: usize) -> String {
     if t.chars().count() > n {
@@ -2184,12 +2255,10 @@ fn context_menu_overlay(s: &State, cm: &ContextMenu, w: f32, h: f32) -> El {
         .absolute(0., 0.)
 }
 fn main() {
-    let app = App::new(AppSpec::new(
-        "Observatory",
-        (1280., 800.),
-        || unreachable!(),
-        view,
-    ));
+    let mut spec = AppSpec::new("Observatory", (1280., 800.), || unreachable!(), view);
+    spec.fonts = &[FONT_SANS, FONT_MONO, FONT_DISPLAY];
+    spec.families = ("Instrument Sans", "Source Code Pro");
+    let app = App::new(spec);
     #[cfg(not(target_arch = "wasm32"))]
     let app = app.window_options(
         rune::WindowOptions::default()

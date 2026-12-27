@@ -516,11 +516,7 @@ pub fn vitals_strip(s: &State, w: f32) -> El {
 }
 pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
     let mut view = rect(w, height, BG, 0.)
-        .child(
-            label("Metrics", 13.5, WHITE)
-                .font(TextStyle::new(13.5, 600.))
-                .absolute(16., 10.),
-        );
+        .child(display("Metrics", 14.5, WHITE).absolute(16., 9.));
     let mut x = 78.;
     for (i, t) in GROUPS.iter().enumerate() {
         let width = 18. + t.len() as f32 * 7.;

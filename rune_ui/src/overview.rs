@@ -1105,7 +1105,7 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
         && (s.dag_drawer_hover || s.dag_drawer_pinned || s.dag_editing);
     let drawer_h = if selected_node.is_some() {
         if drawer_expanded {
-            (h * 0.48).clamp(224., 310.)
+            (h * 0.54).clamp(240., 360.)
         } else {
             98.
         }
@@ -1118,9 +1118,8 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
         .child(rect(w, hdr_h, PANEL, 0.).absolute(0., 0.))
         .child(rule(w, 1.).absolute(0., hdr_h - 1.))
         .child(
-            label("Experiment DAG", 13.5, WHITE)
-                .font(TextStyle::new(13.5, 600.))
-                .absolute(16., 9.),
+            display("Experiment DAG", 14.5, WHITE)
+                .absolute(16., 8.),
         )
         .child(
             mono(
@@ -1128,7 +1127,7 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
                 11.,
                 MUTED,
             )
-            .absolute(132., 11.),
+            .absolute(140., 11.),
         );
 
     let mut px = w - 12.;
@@ -1545,6 +1544,14 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
                 .absolute(ax, 10.),
         );
         ax -= 6.;
+        ax -= 58.;
+        drawer = drawer.child(
+            pill(if s.dag_drawer_pinned { "Pinned" } else { "Pin" }, 58., s.dag_drawer_pinned)
+                .help("Keep journal drawer expanded while scrolling".to_owned())
+                .on_press(|s: &mut State| s.dag_drawer_pinned = !s.dag_drawer_pinned)
+                .absolute(ax, 10.),
+        );
+        ax -= 6.;
         let branch_cmd = format!(
             "puffertel exp branch <new_id> --from {} --set key=val --hypothesis \"...\"",
             sel.id
@@ -1736,30 +1743,29 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
             }
             drawer = drawer.child(body.absolute(0., 46.));
         } else {
-            // Expanded Read-Only Full Scrollable Journal View (wrapped text, zero clipping)
+            // Expanded Read-Only Full Scrollable Journal View (true word-wrapping, zero offscreen clipping)
             let scroll_h = (drawer_h - 50.).max(80.);
-            let content_w = (w - 40.).max(260.);
+            let content_w = (w - 44.).max(260.);
             let mut jscroll = scroll("dag-journal-scroll", w, scroll_h);
-            let push_section = |mut sc: El, heading: &str, text: &str, col: u32, is_mono: bool| -> El {
-                if text.is_empty() {
+            let push_section = |mut sc: El, heading: &str, body_txt: &str, col: u32, is_mono: bool| -> El {
+                if body_txt.is_empty() {
                     return sc;
                 }
-                let chars_per_line = ((content_w / if is_mono { 6.8 } else { 6.4 }).floor() as usize).max(36);
-                let est_lines = text
-                    .split('\n')
-                    .map(|ln| (ln.chars().count().max(1) + chars_per_line - 1) / chars_per_line)
-                    .sum::<usize>()
-                    .max(1);
-                let block_h = 18. + est_lines as f32 * 17.5 + 8.;
+                let fsize: f32 = if is_mono { 11.5 } else { 12.5 };
+                let lh = (fsize * 1.45).round();
+                let char_w = if is_mono { 7.2 } else { 6.9 };
+                let max_chars = ((content_w / char_w).floor() as usize).max(28);
+                let est_lines = wrap_lines(body_txt, max_chars);
+                let block_h = 20. + (est_lines as f32 + 0.5) * lh + 10.;
                 let txt_el = if is_mono {
-                    mono(text, 11.5, col).w(content_w)
+                    mono_wrap(body_txt, fsize, col, content_w)
                 } else {
-                    label(text, 12.5, col).w(content_w)
+                    prose(body_txt, fsize, col, content_w)
                 };
                 sc = sc.child(
                     el().size(w, block_h)
                         .child(mono(heading, 9.5, MUTED).absolute(16., 2.))
-                        .child(txt_el.absolute(16., 17.)),
+                        .child(txt_el.absolute(16., 18.)),
                 );
                 sc
             };
@@ -1781,14 +1787,20 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
                 jscroll = push_section(jscroll, "CONFIG TOGGLES", &t_str, PRIMARY, true);
             }
             if !sel.notes.is_empty() {
-                let notes_str = sel
-                    .notes
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, n)| format!("{}. {n}", idx + 1))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                jscroll = push_section(jscroll, "JOURNAL NOTES", &notes_str, 0xd4dfec, false);
+                jscroll = jscroll.child(
+                    el().size(w, 18.)
+                        .child(mono(format!("JOURNAL NOTES ({})", sel.notes.len()), 9.5, MUTED).absolute(16., 2.)),
+                );
+                let max_chars = ((content_w / 6.9).floor() as usize).max(28);
+                for (ni, note) in sel.notes.iter().enumerate() {
+                    let bullet = format!("{}. {note}", ni + 1);
+                    let est = wrap_lines(&bullet, max_chars);
+                    let row_h = (est as f32 + 0.35) * 18.0 + 8.0;
+                    jscroll = jscroll.child(
+                        el().size(w, row_h)
+                            .child(prose(bullet, 12.5, 0xd4dfec, content_w).absolute(16., 2.)),
+                    );
+                }
             }
             drawer = drawer.child(jscroll.absolute(0., 48.));
         }

@@ -347,6 +347,17 @@ pub fn run_server(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     if flag_present(args, "--init") {
         return 0
     }
+    if flag_present(args, "--compact") {
+        let data_dir = opt_val(args, "--data-dir", settings.lookup("data") ?? "./data")
+        let jpath = "$data_dir/frames.log"
+        let (raw_in, zst_out) = compact_journal_zstd(jpath)
+        if raw_in == 0 {
+            let _ = try std.sys.Stdio.write_out("Nothing new to compact in $jpath\n")
+        } else {
+            let _ = try std.sys.Stdio.write_out("Compacted ${raw_in} raw bytes -> ${zst_out} bytes in $jpath.zst\n")
+        }
+        return 0
+    }
 
     let agent_url = opt_val(args, "--agent", "")
     if !agent_url.is_empty() {

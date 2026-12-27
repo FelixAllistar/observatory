@@ -167,21 +167,31 @@ fn render_node(
             }
             let iw = (w - pad * 2.).max(0.0);
             let total_gaps = gap * children.len().saturating_sub(1) as f32;
-            let fixed: f32 = children
+            let kpi_count = children
                 .iter()
-                .filter_map(|c| {
-                    if let Some(fh) = c["height"].as_f64() {
-                        Some(fh as f32)
-                    } else if c["height"].as_str() == Some("auto") {
-                        Some(auto_height(s, c))
+                .filter(|c| matches!(c["type"].as_str(), Some("kpi_strip" | "metric_group")))
+                .count();
+            let eff_fixed = |c: &Value| -> Option<f32> {
+                let t = c["type"].as_str().unwrap_or("");
+                if let Some(fh) = c["height"].as_f64() {
+                    let v = fh as f32;
+                    if matches!(t, "kpi_strip" | "metric_group") && kpi_count >= 2 {
+                        Some(v.min(35.0))
+                    } else if t == "note" {
+                        Some(v.min(26.0))
                     } else {
-                        None
+                        Some(v)
                     }
-                })
-                .sum();
+                } else if c["height"].as_str() == Some("auto") {
+                    Some(auto_height(s, c))
+                } else {
+                    None
+                }
+            };
+            let fixed: f32 = children.iter().filter_map(&eff_fixed).sum();
             let flex_w: f32 = children
                 .iter()
-                .filter(|c| c["height"].is_null())
+                .filter(|c| eff_fixed(c).is_none())
                 .map(|c| c["weight"].as_f64().unwrap_or(1.0) as f32)
                 .sum::<f32>()
                 .max(1e-4);
@@ -190,10 +200,8 @@ fn render_node(
             let mut y = pad;
             let max_y = (h - pad).max(pad);
             for (idx, c_node) in children.iter().enumerate() {
-                let ch = if let Some(fh) = c_node["height"].as_f64() {
-                    (fh as f32).min((max_y - y).max(0.0))
-                } else if c_node["height"].as_str() == Some("auto") {
-                    auto_height(s, c_node).min((max_y - y).max(0.0))
+                let ch = if let Some(fh) = eff_fixed(c_node) {
+                    fh.min((max_y - y).max(0.0))
                 } else {
                     let wt = c_node["weight"].as_f64().unwrap_or(1.0) as f32;
                     (rem * wt / flex_w).round().min((max_y - y).max(0.0))
@@ -270,8 +278,15 @@ fn render_node(
         "note" => {
             let txt = node["text"].as_str().unwrap_or("");
             rect(w, h, PANEL, 0.)
+                .help(txt.to_owned())
+                .child(rect(2.5, (h - 10.).max(8.), PRIMARY, 1.).absolute(12., 5.))
                 .child(rule(w, 1.).absolute(0., h - 1.))
-                .child(label(txt, 12., MUTED).w(w - 28.).truncate_fade().absolute(14., (h - 16.) * 0.5))
+                .child(
+                    label(txt, 11.5, 0xC4CFDE)
+                        .w(w - 32.)
+                        .truncate_fade()
+                        .absolute(22., (h - 15.) * 0.5),
+                )
         }
         "divider" => rule(w, 1.),
         _ => el().size(w, h),
@@ -303,34 +318,39 @@ fn metric_group(s: &State, node: &Value, w: f32, h: f32) -> El {
             .and_then(|m| m.get(&s.data.focus))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let val_opt = line
-            .last()
-            .map(|p| p[3])
-            .or_else(|| focused_run.and_then(|run| s.value(run, key)));
+        let val_opt = focused_run
+            .and_then(|run| s.value(run, key))
+            .or_else(|| line.last().map(|p| p[3]));
         let val_str = val_opt
             .map(|v| format!("{}{unit}", num(v)))
             .unwrap_or_else(|| "—".into());
         let active = s.metric == key;
         let k_owned = key.to_owned();
         let cw = (col_w - 4.).max(44.);
+        let compact = h <= 36.5;
         let cell = el()
-            .size(cw, h - 6.)
+            .size(cw, (h - 4.).max(24.))
             .radius(4.)
             .fill(c(if active { RAISED } else { PANEL }))
             .hover_fill(c(RAISED))
             .help(format!("{key}: {val_str} (click to plot)"))
-            .child(mono(lbl, 10.5, MUTED).w(cw - 8.).truncate_fade().absolute(6., 4.))
             .child(
-                mono(val_str, 13., if active { PRIMARY } else { WHITE })
+                mono(lbl, if compact { 9.5 } else { 10.5 }, MUTED)
                     .w(cw - 8.)
                     .truncate_fade()
-                    .absolute(6., 18.),
+                    .absolute(6., if compact { 2. } else { 4. }),
+            )
+            .child(
+                mono(val_str, if compact { 12. } else { 13. }, if active { PRIMARY } else { WHITE })
+                    .w(cw - 8.)
+                    .truncate_fade()
+                    .absolute(6., if compact { 14. } else { 18. }),
             )
             .on_press(move |s: &mut State| {
                 s.pick_metric(k_owned.clone());
                 s.refresh();
             });
-        box_el = box_el.child(cell.absolute(x, 3.));
+        box_el = box_el.child(cell.absolute(x, 2.));
     }
     box_el
 }
