@@ -367,6 +367,7 @@ struct State {
     dag_drag_start: Option<[f32; 2]>,
     invert_zoom: bool,
     invert_pan: bool,
+    ui_scale: f32,
     cfg_search: TextEdit,
     cfg_diffs_only: bool,
     history: Vec<NavSpot>,
@@ -487,6 +488,7 @@ impl State {
             dag_drag_start: None,
             invert_zoom: saved.invert_zoom.unwrap_or(false),
             invert_pan: saved.invert_pan.unwrap_or(false),
+            ui_scale: saved.ui_scale.unwrap_or(2.0),
             cfg_search: TextEdit::new(""),
             cfg_diffs_only: true,
             history: vec![NavSpot {
@@ -1715,8 +1717,10 @@ fn timer(h: AppHandle<State>) {
 }
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (w, h) = cx.window_size();
-    let width = w.max(640.);
-    let height = h.max(420.);
+    let max_fit = (w / 1180.).min(h / 700.).max(1.0);
+    let scale = s.ui_scale.clamp(1.0, 2.5).min(max_fit);
+    let width = (w / scale).max(640.);
+    let height = (h / scale).max(420.);
     let mut layer = vec![];
     let mut root = rect(width, height, BG, 0.).child(chrome::header(s, width, cx).absolute(0., 0.));
     if s.auth {
@@ -1757,6 +1761,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         let main = viewspec::render_page(s, s.tab, selected, &mut layer, mw, mh);
         root = root.child(main.absolute(236., 42.));
     }
+    for overlay in layer {
+        root = root.child(overlay);
+    }
+    if let Some(cm) = &s.ctx_menu {
+        let scaled_cm = ContextMenu {
+            x: cm.x / scale,
+            y: cm.y / scale,
+            target: cm.target.clone(),
+        };
+        root = root.child(context_menu_overlay(s, &scaled_cm, width, height));
+    }
+    if s.boxes_open {
+        root = root.child(boxes_overlay(s, width, height));
+    }
+    if s.alerts_open {
+        root = root.child(alerts_overlay(s, width, height));
+    }
     let mut frame = el()
         .w_full()
         .h_full()
@@ -1781,22 +1802,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
             _ => false,
         })
-        .child(root);
+        .child(if (scale - 1.0).abs() > 1e-3 {
+            root.scale(scale)
+        } else {
+            root
+        });
     #[cfg(not(target_arch = "wasm32"))]
     if !cx.is_maximized() {
         frame = chrome::edges(frame, w, h);
-    }
-    for overlay in layer {
-        frame = frame.child(overlay);
-    }
-    if let Some(cm) = &s.ctx_menu {
-        frame = frame.child(context_menu_overlay(s, cm, w, h));
-    }
-    if s.boxes_open {
-        frame = frame.child(boxes_overlay(s, w, h));
-    }
-    if s.alerts_open {
-        frame = frame.child(alerts_overlay(s, w, h));
     }
     frame
 }
@@ -1991,7 +2004,7 @@ fn alerts_overlay(s: &State, w: f32, h: f32) -> El {
 fn boxes_overlay(s: &State, w: f32, h: f32) -> El {
     let pw = 560.;
     let list_h = (s.data.box_list.len().max(1) as f32 * 38.).min(200.);
-    let ph = 304. + list_h;
+    let ph = 342. + list_h;
     let px = ((w - pw) * 0.5).max(16.);
     let py = ((h - ph) * 0.30).max(52.);
     let mut panel = el()
@@ -2159,7 +2172,22 @@ fn boxes_overlay(s: &State, w: f32, h: f32) -> El {
                 s.save_prefs();
             })
             .absolute(196., fy + 196.),
+        )
+        .child(label("UI Scale", 12., MUTED).absolute(18., fy + 234.));
+    for (si, (lbl, val)) in [("1.0×", 1.0_f32), ("1.25×", 1.25), ("1.5×", 1.5), ("2.0×", 2.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let on = (s.ui_scale - val).abs() < 0.05;
+        panel = panel.child(
+            pill(lbl, 56., on)
+                .on_press(move |s: &mut State| {
+                    s.ui_scale = val;
+                    s.save_prefs();
+                })
+                .absolute(84. + si as f32 * 62., fy + 230.),
         );
+    }
     el().size(w, h)
         .fill(c(0x000000).alpha(0.45))
         .on_press(|s: &mut State| s.boxes_open = false)

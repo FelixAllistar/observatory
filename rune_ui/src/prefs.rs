@@ -29,6 +29,7 @@ pub struct Prefs {
     pub cumulative_lineage: Option<bool>,
     pub invert_zoom: Option<bool>,
     pub invert_pan: Option<bool>,
+    pub ui_scale: Option<f32>,
     pub metric_order: Vec<String>,
 }
 
@@ -117,6 +118,7 @@ pub fn load() -> Prefs {
         cumulative_lineage: v["cumulative_lineage"].as_bool(),
         invert_zoom: v["invert_zoom"].as_bool(),
         invert_pan: v["invert_pan"].as_bool(),
+        ui_scale: v["ui_scale"].as_f64().map(|n| (n as f32).clamp(1.0, 2.5)),
         metric_order: v["metric_order"]
             .as_array()
             .into_iter()
@@ -166,6 +168,7 @@ pub fn save(s: &super::State) {
         "cumulative_lineage": s.cumulative_lineage,
         "invert_zoom": s.invert_zoom,
         "invert_pan": s.invert_pan,
+        "ui_scale": s.ui_scale,
     });
     let tmp = p.with_extension("json.tmp");
     if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
