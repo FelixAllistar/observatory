@@ -383,7 +383,7 @@ struct State {
     ctx_menu: Option<ContextMenu>,
     boxes_open: bool,
     alerts_open: bool,
-    dismissed_hist_drops: bool,
+    dismissed_alerts: BTreeSet<String>,
     box_name: TextEdit,
     box_host: TextEdit,
     box_port: TextEdit,
@@ -509,7 +509,7 @@ impl State {
             ctx_menu: None,
             boxes_open: false,
             alerts_open: false,
-            dismissed_hist_drops: false,
+            dismissed_alerts: saved.dismissed_alerts,
             box_name: TextEdit::new(""),
             box_host: TextEdit::new(""),
             box_port: TextEdit::new("22"),
@@ -1597,6 +1597,24 @@ impl State {
         prefs::save(self);
         self.selection_changed();
     }
+    fn dismiss_alert(&mut self, key: String) {
+        self.dismissed_alerts.insert(key);
+        self.index = cache::RunIndex::build(self);
+        self.save_prefs();
+    }
+    fn clear_all_alerts(&mut self) {
+        let keys: Vec<String> = self.index.alerts.iter().map(|a| a.key.clone()).collect();
+        for k in keys {
+            self.dismissed_alerts.insert(k);
+        }
+        self.index = cache::RunIndex::build(self);
+        self.save_prefs();
+    }
+    fn restore_alerts(&mut self) {
+        self.dismissed_alerts.clear();
+        self.index = cache::RunIndex::build(self);
+        self.save_prefs();
+    }
     fn save_prefs(&self) {
         prefs::save(self);
     }
@@ -1761,7 +1779,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn alerts_overlay(s: &State, w: f32, h: f32) -> El {
-    let pw = 540.;
+    let pw = 560.;
     let items = &s.index.alerts;
     let rules_n = s
         .data
@@ -1769,28 +1787,35 @@ fn alerts_overlay(s: &State, w: f32, h: f32) -> El {
         .as_ref()
         .and_then(|v| v["alerts"].as_array())
         .map_or(0, Vec::len);
-    let list_h = (items.len().max(1) as f32 * 44.).clamp(72., 280.);
-    let ph = 132. + list_h + (rules_n.min(4) as f32 * 20.);
+    let list_h = (items.len().max(1) as f32 * 48.).clamp(72., 288.);
+    let ph = 134. + list_h + (rules_n.min(6) as f32 * 20.);
     let px = (w - pw - 20.).max(16.);
     let py = 46.;
+    let count_txt = if items.is_empty() {
+        "All clear".to_owned()
+    } else {
+        format!("{} active", items.len())
+    };
     let mut panel = el()
         .size(pw, ph)
         .fill(c(PANEL))
         .border(1., c(EDGE))
         .radius(6.)
         .on_press(|_: &mut State| {})
-        .child(label("Alerts & Telemetry Drops", 14.5, WHITE).absolute(16., 13.))
+        .child(display("Alerts", 15., WHITE).absolute(16., 11.))
         .child(
             mono(
-                format!(
-                    "{} active · {} historical",
-                    s.index.active_alerts,
-                    items.len().saturating_sub(s.index.active_alerts)
-                ),
+                count_txt,
                 11.,
-                MUTED,
+                if items.is_empty() {
+                    MINT
+                } else if s.index.active_error_alerts > 0 {
+                    ROSE
+                } else {
+                    GOLD
+                },
             )
-            .absolute(196., 15.),
+            .absolute(74., 15.),
         )
         .child(rule(pw, 1.).absolute(0., 42.));
 
@@ -1801,62 +1826,87 @@ fn alerts_overlay(s: &State, w: f32, h: f32) -> El {
             .on_press(|s: &mut State| s.alerts_open = false)
             .absolute(bx, 9.),
     );
-    if s.index.hist_drops > 0 {
-        bx -= 130.;
-        let lbl = if s.dismissed_hist_drops {
-            "Show hist badge"
-        } else {
-            "Hide hist badge"
-        };
+    if !s.dismissed_alerts.is_empty() {
+        let lbl = format!("Restore ({})", s.dismissed_alerts.len());
+        let rw = (lbl.len() as f32 * 6.8 + 18.).max(82.);
+        bx -= rw + 6.;
         panel = panel.child(
-            pill(lbl, 124., false)
-                .on_press(|s: &mut State| s.dismissed_hist_drops = !s.dismissed_hist_drops)
+            pill(&lbl, rw, false)
+                .help("Restore all dismissed alerts".to_owned())
+                .on_press(|s: &mut State| s.restore_alerts())
+                .absolute(bx, 9.),
+        );
+    }
+    if !items.is_empty() {
+        bx -= 76. + 6.;
+        panel = panel.child(
+            pill("Clear all", 76., false)
+                .help("Dismiss all current alerts".to_owned())
+                .on_press(|s: &mut State| s.clear_all_alerts())
                 .absolute(bx, 9.),
         );
     }
 
     if items.is_empty() {
         panel = panel.child(
-            label("All clear — no active alerts or telemetry drops.", 12.5, MINT).absolute(16., 60.),
+            label("All clear — no active alerts.", 12.5, MINT).absolute(16., 60.),
         );
     } else {
         let mut rows = scroll("alerts-list", pw - 2., list_h);
         for (i, a) in items.iter().enumerate() {
-            let col = match a.severity.as_str() {
+            let accent = match a.severity.as_str() {
                 "error" => ROSE,
                 "warn" => GOLD,
                 _ => MUTED,
             };
             let rh = a.run_hash.clone();
-            let row = el()
-                .key(format!("alert-{i}"))
-                .size(pw - 2., 44.)
+            let metric_jump = a.metric.clone();
+            let dismiss_key = a.key.clone();
+            let click_area = el()
+                .size(pw - 44., 48.)
                 .hover_fill(c(RAISED))
-                .child(rect(6., 6., col, 3.).absolute(16., 18.))
+                .child(rect(2.5, 32., accent, 1.).absolute(0., 8.))
+                .child(alert_icon(&a.severity, 13.).absolute(14., 16.))
                 .child(
-                    mono(&a.title, 12., if a.active { WHITE } else { 0xC4CFDE })
-                        .w(190.)
+                    mono(&a.title, 12., WHITE)
+                        .w(188.)
                         .truncate_fade()
-                        .absolute(30., 7.),
+                        .absolute(35., 8.),
                 )
                 .child(
                     mono(format!("{} · {}", a.env, a.run_id), 11., PRIMARY)
-                        .w(pw - 245.)
+                        .w(pw - 278.)
                         .truncate_fade()
-                        .absolute(226., 7.),
+                        .absolute(228., 8.),
                 )
                 .child(
                     mono(&a.detail, 10.5, MUTED)
-                        .w(pw - 50.)
+                        .w(pw - 86.)
                         .truncate_fade()
-                        .absolute(30., 24.),
+                        .absolute(35., 26.),
                 )
-                .child(rule(pw - 28., 1.).absolute(14., 43.))
                 .on_press(move |s: &mut State| {
                     s.alerts_open = false;
                     s.tab = 1;
                     s.select_single_run(&rh, true);
+                    if !metric_jump.is_empty() {
+                        s.pick_metric(metric_jump.clone());
+                        s.refresh();
+                    }
                 });
+            let dismiss_btn = el()
+                .size(34., 48.)
+                .center()
+                .hover_fill(c(HIGHEST))
+                .help("Dismiss alert".to_owned())
+                .child(mono("×", 14., MUTED))
+                .on_press(move |s: &mut State| s.dismiss_alert(dismiss_key.clone()));
+            let row = el()
+                .key(format!("alert-{i}"))
+                .size(pw - 2., 48.)
+                .child(click_area.absolute(0., 0.))
+                .child(dismiss_btn.absolute(pw - 38., 0.))
+                .child(rule(pw - 24., 1.).absolute(12., 47.));
             rows = rows.child(row);
         }
         panel = panel.child(rows.absolute(1., 44.));
@@ -1866,7 +1916,7 @@ fn alerts_overlay(s: &State, w: f32, h: f32) -> El {
     panel = panel
         .child(rule(pw, 1.).absolute(0., fy))
         .child(
-            mono("VIEWSPEC IR ALERT RULES", 9.5, MUTED).absolute(16., fy + 10.),
+            mono("ARMED VIEWSPEC IR RULES", 9.5, MUTED).absolute(16., fy + 10.),
         );
     if let Some(arr) = s
         .data
@@ -1874,22 +1924,24 @@ fn alerts_overlay(s: &State, w: f32, h: f32) -> El {
         .as_ref()
         .and_then(|v| v["alerts"].as_array())
     {
-        for (ri, r) in arr.iter().take(4).enumerate() {
+        for (ri, r) in arr.iter().take(6).enumerate() {
             let lbl = field(r, "label");
             let m = field(r, "metric");
             let op = field(r, "op");
             let thr = r["threshold"].as_f64().unwrap_or(0.0) as f32;
             let sev = field(r, "severity");
-            panel = panel.child(
-                mono(
-                    format!("• {}  ({} {} {})  [{}]", lbl, m, op, num(thr), sev),
-                    11.,
-                    if sev == "error" { ROSE } else { GOLD },
-                )
-                .w(pw - 32.)
-                .truncate_fade()
-                .absolute(16., fy + 28. + ri as f32 * 20.),
-            );
+            panel = panel
+                .child(alert_icon(sev, 10.).absolute(16., fy + 30. + ri as f32 * 20.))
+                .child(
+                    mono(
+                        format!("{lbl}  ({m} {op} {})", num(thr)),
+                        11.,
+                        if sev == "error" { ROSE } else { GOLD },
+                    )
+                    .w(pw - 48.)
+                    .truncate_fade()
+                    .absolute(32., fy + 28. + ri as f32 * 20.),
+                );
         }
         if arr.is_empty() {
             panel = panel.child(
@@ -1899,7 +1951,7 @@ fn alerts_overlay(s: &State, w: f32, h: f32) -> El {
         }
     } else {
         panel = panel.child(
-            label("Add an `\"alerts\": [...]` array in ~/.config/puffertel/views/global.json or envs/<env>.json.", 11., MUTED)
+            label("Add an `\"alerts\": [...]` array in ~/.config/puffertel/views/envs/<env>.json.", 11., MUTED)
                 .w(pw - 32.)
                 .truncate_fade()
                 .absolute(16., fy + 28.),

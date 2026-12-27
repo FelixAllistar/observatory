@@ -41,6 +41,40 @@ pub fn pill(label_txt: &str, w: f32, active: bool) -> El {
         ))
 }
 
+/// Crisp vector alert icon (filled triangle with `!` cutout) for error/warn/drop signals.
+pub fn alert_icon(severity: &str, size: f32) -> El {
+    let col = match severity {
+        "error" => ROSE,
+        "warn" => GOLD,
+        _ => MUTED,
+    };
+    let ink = c(col);
+    let cut = c(SURFACE_LOWEST);
+    let s = size;
+    let cx = s * 0.5;
+    let top = [cx, s * 0.10];
+    let bl = [s * 0.08, s * 0.88];
+    let br = [s * 0.92, s * 0.88];
+    let shape = Shape::new()
+        .triangles(vec![top, br, bl], [ink.alpha(0.92)])
+        .segment(top, br, 1.1, rune::LineCap::Round, ink)
+        .segment(br, bl, 1.1, rune::LineCap::Round, ink)
+        .segment(bl, top, 1.1, rune::LineCap::Round, ink)
+        .segment(
+            [cx, s * 0.36],
+            [cx, s * 0.62],
+            (s * 0.13).max(1.2),
+            rune::LineCap::Round,
+            cut,
+        )
+        .rounded_rect(
+            [cx - s * 0.075, s * 0.71, s * 0.15, s * 0.15],
+            s * 0.075,
+            cut,
+        );
+    canvas(shape.view_box(s, s)).cache().size(s, s)
+}
+
 pub fn kit() -> &'static Kit {
     static KIT: std::sync::OnceLock<Kit> = std::sync::OnceLock::new();
     KIT.get_or_init(|| {

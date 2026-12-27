@@ -843,13 +843,15 @@ pub fn render_env_strip(s: &State, w: f32, h: f32) -> El {
         let best = es.best_score.map(num).unwrap_or_else(|| "—".into());
         let mut tile = el()
             .size(cw, h - 12.)
-            .radius(4.)
-            .fill(c(BG))
-            .border(1., c(if has_live { 0x375570 } else { EDGE }))
+            .radius(3.)
+            .fill(c(if has_live { 0x101A24 } else { 0x0A1016 }))
+            .border(1., c(if has_live { 0x2B445C } else { 0x1A2430 }))
             .hover_fill(c(RAISED))
             .on_press(move |s: &mut State| s.enter_env(&env_owned, Some(1)));
         if has_live {
-            tile = tile.child(rect(5., 5., PRIMARY, 2.5).absolute(10., 10.));
+            tile = tile
+                .child(el().size(cw - 2., 2.).fill(c(PRIMARY)).absolute(1., 0.))
+                .child(rect(5., 5., PRIMARY, 2.5).absolute(10., 10.));
         }
         tile = tile
             .child(
@@ -967,6 +969,8 @@ pub fn render_active_fleet(s: &State, w: f32, h: f32) -> El {
         }
 
         let meta_w = (cw * 0.36).clamp(150., 290.);
+        let card_alert = s.index.run_alerts.get(id(run)).map(String::as_str);
+        let title_x = 36. + env_w + if card_alert.is_some() { 16. } else { 0. };
         cell = cell
             .child(live_spinner(10.).absolute(14., 10.))
             .child(
@@ -977,12 +981,20 @@ pub fn render_active_fleet(s: &State, w: f32, h: f32) -> El {
                     .center()
                     .child(mono(&env_up, 9.5, PRIMARY))
                     .absolute(30., 7.),
-            )
+            );
+        if let Some(sev) = card_alert {
+            cell = cell.child(
+                alert_icon(sev, 11.)
+                    .help("Active alert on this run — open Alerts to inspect".to_owned())
+                    .absolute(36. + env_w, 9.5),
+            );
+        }
+        cell = cell
             .child(
                 mono(&item.title, 12.5, WHITE)
-                    .w((cw - env_w - meta_w - 52.).max(80.))
+                    .w((cw - title_x - meta_w - 16.).max(80.))
                     .truncate_fade()
-                    .absolute(36. + env_w, 8.),
+                    .absolute(title_x, 8.),
             )
             .child(
                 right(
@@ -1242,11 +1254,11 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
                 }
                 let mid_x = (p0[0] + p3[0]) * 0.5;
                 let col = if nodes[e.to].active {
-                    c(MINT).alpha(0.65)
+                    c(MINT).alpha(0.70)
                 } else if nodes[e.to].is_best {
-                    c(GOLD).alpha(0.65)
+                    c(GOLD).alpha(0.68)
                 } else {
-                    c(0x4b5a70).alpha(0.65)
+                    c(0x3B495C).alpha(0.55)
                 };
                 let stroke = if nodes[e.to].active || nodes[e.to].is_best {
                     1.5
@@ -1366,16 +1378,31 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
         } else if n.active {
             0x375570
         } else if n.is_best {
-            GOLD
+            0x6E562E
+        } else if n.is_external {
+            0x151E28
         } else {
-            EDGE
+            0x1B2633
         };
         let bg_col = if is_sel {
-            RAISED
+            0x162230
+        } else if n.active {
+            0x111C28
+        } else if n.is_best {
+            0x121922
         } else if n.is_external {
-            SURFACE_LOWEST
+            0x080D13
         } else {
-            PANEL
+            0x0B1219
+        };
+        let accent_bar = if n.active {
+            Some(PRIMARY)
+        } else if n.is_best {
+            Some(GOLD)
+        } else if is_sel {
+            Some(PRIMARY)
+        } else {
+            None
         };
         let right_txt = n
             .score
@@ -1424,7 +1451,7 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
         let mut box_el = el()
             .key(format!("dag-n-{i}"))
             .size(node_w, node_h)
-            .radius(5.)
+            .radius(4.)
             .fill(c(bg_col))
             .border(if is_sel { 1.5 } else { 1. }, c(border_col))
             .hover_fill(c(RAISED))
@@ -1458,6 +1485,14 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
                 .truncate_fade()
                 .absolute(11., 49. * zoom),
             );
+        if let Some(bar_col) = accent_bar {
+            box_el = box_el.child(
+                el().size(2.5, (node_h - 8.).max(8.))
+                    .radius(1.)
+                    .fill(c(bar_col))
+                    .absolute(1., 4.),
+            );
+        }
         if n.active {
             box_el = box_el.child(live_spinner((10. * zoom).clamp(8., 12.)).absolute(8., 10. * zoom));
         }

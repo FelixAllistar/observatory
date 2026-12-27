@@ -14,6 +14,7 @@ pub struct EnvWallPrefs {
 #[derive(Default)]
 pub struct Prefs {
     pub hidden_runs: BTreeSet<String>,
+    pub dismissed_alerts: BTreeSet<String>,
     pub pinned_metrics: BTreeSet<String>,
     pub hidden_metrics: BTreeSet<String>,
     pub env_walls: BTreeMap<String, EnvWallPrefs>,
@@ -101,6 +102,7 @@ pub fn load() -> Prefs {
     }
     Prefs {
         hidden_runs: set("hidden_runs"),
+        dismissed_alerts: set("dismissed_alerts"),
         pinned_metrics: set("pinned_metrics"),
         hidden_metrics: set("hidden_metrics"),
         env_walls,
@@ -151,6 +153,7 @@ pub fn save(s: &super::State) {
     }
     let payload = json!({
         "hidden_runs": s.selection.hidden.iter().collect::<Vec<_>>(),
+        "dismissed_alerts": s.dismissed_alerts.iter().collect::<Vec<_>>(),
         "env_walls": env_walls,
         "hide_smoke": s.selection.hide_smoke,
         "same_env": s.same_env,

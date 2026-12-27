@@ -296,11 +296,14 @@ fn render_node(
 fn metric_group(s: &State, node: &Value, w: f32, h: f32) -> El {
     let items = node["metrics"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let cols = items.len().clamp(1, 10);
-    let mut box_el = rect(w, h, PANEL, 0.)
-        .child(rule(w, 1.).absolute(0., 0.))
-        .child(rule(w, 1.).absolute(0., h - 1.));
-    let col_w = (w - 24.) / cols as f32;
+    let hairline = 0x17212C;
+    let strip_bg = 0x0A1016;
+    let mut box_el = rect(w, h, strip_bg, 0.)
+        .child(el().size(w, 1.).fill(c(hairline)).absolute(0., 0.))
+        .child(el().size(w, 1.).fill(c(hairline)).absolute(0., h - 1.));
+    let col_w = w / cols as f32;
     let focused_run = s.data.runs.iter().find(|r| id(r) == s.data.focus);
+    let compact = h <= 36.5;
     for (idx, item) in items.iter().enumerate() {
         let key = item["key"].as_str().or_else(|| item.as_str()).unwrap_or("");
         if key.is_empty() {
@@ -310,7 +313,7 @@ fn metric_group(s: &State, node: &Value, w: f32, h: f32) -> El {
             .as_str()
             .unwrap_or_else(|| key.rsplit('/').next().unwrap_or(key));
         let unit = item["unit"].as_str().unwrap_or("");
-        let x = 12. + idx as f32 * col_w;
+        let x = idx as f32 * col_w;
         let line = s
             .data
             .series
@@ -325,32 +328,64 @@ fn metric_group(s: &State, node: &Value, w: f32, h: f32) -> El {
             .map(|v| format!("{}{unit}", num(v)))
             .unwrap_or_else(|| "—".into());
         let active = s.metric == key;
+        let alert = s
+            .index
+            .metric_alerts
+            .get(&(s.data.focus.clone(), key.to_owned()));
+        let (cell_bg, hover_bg, val_col, top_bar) = if let Some(al) = alert {
+            if al.severity == "error" {
+                (0x231316, 0x2E181C, ROSE, Some(ROSE))
+            } else {
+                (0x201A10, 0x2B2214, GOLD, Some(GOLD))
+            }
+        } else if active {
+            (0x111B26, 0x162230, PRIMARY, Some(PRIMARY))
+        } else {
+            (strip_bg, 0x101822, WHITE, None)
+        };
+        let tip = if let Some(al) = alert {
+            format!("{key}: {val_str}  ·  ALERT: {} ({})  — click to plot", al.title, al.detail)
+        } else {
+            format!("{key}: {val_str} (click to plot)")
+        };
         let k_owned = key.to_owned();
-        let cw = (col_w - 4.).max(44.);
-        let compact = h <= 36.5;
-        let cell = el()
-            .size(cw, (h - 4.).max(24.))
-            .radius(4.)
-            .fill(c(if active { RAISED } else { PANEL }))
-            .hover_fill(c(RAISED))
-            .help(format!("{key}: {val_str} (click to plot)"))
+        let cw = col_w.max(44.);
+        let lbl_w = if alert.is_some() { cw - 30. } else { cw - 16. };
+        let mut cell = el()
+            .size(cw, (h - 2.).max(24.))
+            .fill(c(cell_bg))
+            .hover_fill(c(hover_bg))
+            .help(tip)
             .child(
-                mono(lbl, if compact { 9.5 } else { 10.5 }, MUTED)
-                    .w(cw - 8.)
+                mono(lbl, if compact { 9.5 } else { 10. }, if alert.is_some() { val_col } else { MUTED })
+                    .w(lbl_w.max(20.))
                     .truncate_fade()
-                    .absolute(6., if compact { 2. } else { 4. }),
+                    .absolute(10., if compact { 3. } else { 5. }),
             )
             .child(
-                mono(val_str, if compact { 12. } else { 13. }, if active { PRIMARY } else { WHITE })
-                    .w(cw - 8.)
+                mono(val_str, if compact { 12.5 } else { 13.5 }, val_col)
+                    .w((cw - 18.).max(24.))
                     .truncate_fade()
-                    .absolute(6., if compact { 14. } else { 18. }),
+                    .absolute(10., if compact { 15. } else { 19. }),
             )
             .on_press(move |s: &mut State| {
                 s.pick_metric(k_owned.clone());
                 s.refresh();
             });
-        box_el = box_el.child(cell.absolute(x, 2.));
+        if let Some(bar_col) = top_bar {
+            cell = cell.child(el().size(cw, 2.).fill(c(bar_col)).absolute(0., 0.));
+        }
+        if let Some(al) = alert {
+            let icon_sz = if compact { 10.5 } else { 11.5 };
+            cell = cell.child(
+                alert_icon(&al.severity, icon_sz)
+                    .absolute(cw - icon_sz - 8., if compact { 4. } else { 6. }),
+            );
+        }
+        if idx > 0 {
+            cell = cell.child(el().size(1., (h - 10.).max(14.)).fill(c(hairline)).absolute(0., 4.));
+        }
+        box_el = box_el.child(cell.absolute(x, 1.));
     }
     box_el
 }

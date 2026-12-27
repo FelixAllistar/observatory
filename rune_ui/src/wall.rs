@@ -153,22 +153,49 @@ fn spark(line: &[Sample], w: f32, color: u32) -> El {
 }
 fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool) -> El {
     let on = s.metric == key;
+    let alert = s
+        .index
+        .metric_alerts
+        .get(&(s.data.focus.clone(), key.to_owned()));
+    let hairline = 0x16202B;
+    let (bg_col, hover_col, left_bar, name_col) = if drop_target {
+        (0x132232, 0x182A3D, Some(PRIMARY), PRIMARY)
+    } else if let Some(al) = alert {
+        if al.severity == "error" {
+            (0x1E1115, 0x28161B, Some(ROSE), ROSE)
+        } else {
+            (0x1C170F, 0x261F14, Some(GOLD), GOLD)
+        }
+    } else if on {
+        (0x101B26, 0x152230, Some(PRIMARY), PRIMARY)
+    } else {
+        (0x0B1118, 0x111A24, None, MUTED)
+    };
+    let env_k = focused_env(s);
+    let pinned = s.wall.is_pinned(env_k, key);
+    let mut name_x = if pinned { 18. } else { 12. };
     let mut tile = el()
         .size(w, h)
-        .radius(6.)
-        .fill(c(if on { RAISED } else { PANEL }))
-        .border(1., c(if drop_target { PRIMARY } else if on { 0x375570 } else { EDGE }))
-        .hover_fill(c(RAISED))
-        .child(
-            mono(key, 11.5, if on { PRIMARY } else { MUTED })
-                .w(w - 86.)
-                .truncate_fade()
-                .absolute(12., 9.),
-        );
-    let env_k = focused_env(s);
-    if s.wall.is_pinned(env_k, key) {
-        tile = tile.child(label("★", 10.5, GOLD).absolute(3., 10.));
+        .fill(c(bg_col))
+        .hover_fill(c(hover_col))
+        .child(el().size(w, 1.).fill(c(hairline)).absolute(0., h - 1.))
+        .child(el().size(1., h).fill(c(hairline)).absolute(w - 1., 0.));
+    if let Some(bar_col) = left_bar {
+        tile = tile.child(el().size(2.5, h).fill(c(bar_col)).absolute(0., 0.));
     }
+    if pinned {
+        tile = tile.child(label("★", 10.5, GOLD).absolute(6., 9.));
+    }
+    if let Some(al) = alert {
+        tile = tile.child(alert_icon(&al.severity, 11.5).absolute(name_x, 10.));
+        name_x += 15.;
+    }
+    tile = tile.child(
+        mono(key, 11., name_col)
+            .w((w - name_x - 82.).max(40.))
+            .truncate_fade()
+            .absolute(name_x, 9.),
+    );
     if let Some(last) = line.last() {
         let unit = if matches!(key, "perf/train" | "perf/rollout") {
             "s"
@@ -188,7 +215,7 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
             min_v = min_v.min(lo);
             max_v = max_v.max(hi);
         }
-        let sw = (w * 0.42).min(132.);
+        let sw = (w * 0.40).min(126.);
         let mut spark_col = 0x7a8a9e;
         if line.len() > 1 {
             let d = last[3] - line[line.len() - 2][3];
@@ -217,7 +244,7 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
             tile = tile.child(
                 right(
                     format!("{delta}{unit}"),
-                    11.5,
+                    11.,
                     if better {
                         MINT
                     } else if worse {
@@ -225,9 +252,9 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
                     } else {
                         MUTED
                     },
-                    72.,
+                    70.,
                 )
-                .absolute(w - 84., 10.),
+                .absolute(w - 82., 9.),
             );
         }
         let cur_val = s
@@ -237,23 +264,34 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
             .find(|r| id(r) == s.data.focus)
             .and_then(|r| s.value(r, key))
             .unwrap_or(last[3]);
+        let val_col = if let Some(al) = alert {
+            if al.severity == "error" { ROSE } else { GOLD }
+        } else {
+            WHITE
+        };
         let spark_y = (h - 42.).max(26.);
         tile = tile
-            .child(mono(format!("{}{unit}", num(cur_val)), 19., WHITE).absolute(14., (h - 32.).max(30.)))
+            .child(mono(format!("{}{unit}", num(cur_val)), 18.5, val_col).absolute(12., (h - 32.).max(30.)))
             .child(spark(&smooth, sw, spark_col).absolute(w - sw - 12., spark_y));
         if min_v.is_finite() && max_v.is_finite() {
             let range_txt = format!("↓{}  ↑{}", num(min_v), num(max_v));
+            let base_tip = format!(
+                "{key}: cur {}{unit}  ·  min {}{unit}  ·  max {}{unit}",
+                num(cur_val),
+                num(min_v),
+                num(max_v)
+            );
+            let full_tip = if let Some(al) = alert {
+                format!("{base_tip}  ·  ALERT: {} ({})", al.title, al.detail)
+            } else {
+                base_tip
+            };
             tile = tile
                 .child(
                     right(range_txt, 9.5, MUTED, (sw + 12.).min(w * 0.56))
-                        .absolute(w - (sw + 12.).min(w * 0.56) - 12., (h - 16.).max(54.)),
+                        .absolute(w - (sw + 12.).min(w * 0.56) - 12., (h - 15.).max(52.)),
                 )
-                .help(format!(
-                    "{key}: cur {}{unit}  ·  min {}{unit}  ·  max {}{unit}",
-                    num(cur_val),
-                    num(min_v),
-                    num(max_v)
-                ));
+                .help(full_tip);
         }
     } else {
         let txt = if s.wall_loading.as_deref() == Some(s.data.focus.as_str()) {
@@ -261,7 +299,10 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
         } else {
             "No samples"
         };
-        tile = tile.child(label(txt, 11.5, MUTED).absolute(14., (h - 26.).max(28.)));
+        tile = tile.child(label(txt, 11.5, MUTED).absolute(12., (h - 26.).max(28.)));
+        if let Some(al) = alert {
+            tile = tile.help(format!("{key}  ·  ALERT: {} ({})", al.title, al.detail));
+        }
     }
     let metric = key.to_owned();
     let ctx_metric = key.to_owned();
@@ -334,7 +375,12 @@ fn ordered_keys(s: &State) -> Vec<String> {
     keys.sort_by_key(|k| {
         let custom = custom_order.iter().position(|v| v == k);
         let fallback = DEFAULT_ORDER.iter().position(|v| *v == k.as_str());
+        let alerting = s
+            .index
+            .metric_alerts
+            .contains_key(&(s.data.focus.clone(), k.clone()));
         (
+            !alerting,
             !s.wall.is_pinned(env_k, k),
             custom.unwrap_or(usize::MAX),
             fallback.unwrap_or(DEFAULT_ORDER.len()),
@@ -356,7 +402,8 @@ fn fmt_uptime(secs: f32) -> String {
     }
 }
 pub fn vitals_strip(s: &State, w: f32) -> El {
-    let mut bar = rect(w, 58., PANEL, 0.).child(rule(w, 1.).absolute(0., 57.));
+    let mut bar = rect(w, 58., 0x0A1016, 0.)
+        .child(el().size(w, 1.).fill(c(0x18222E)).absolute(0., 57.));
     let Some(r) = s.data.runs.iter().find(|r| id(r) == s.data.focus) else {
         return bar.child(label("Select or restore a run to view live vitals", 13., MUTED).absolute(16., 20.));
     };
@@ -374,40 +421,66 @@ pub fn vitals_strip(s: &State, w: f32) -> El {
     let env_w = (env_up.len() as f32 * 6.8 + 14.).max(52.);
     bar = bar.child(
         el().size(env_w, 18.)
-            .radius(4.)
-            .fill(c(if running { 0x1D3347 } else { RAISED }))
-            .border(1., c(if running { 0x375570 } else { EDGE }))
+            .radius(3.)
+            .fill(c(if running { 0x16293B } else { 0x121A23 }))
+            .border(1., c(if running { 0x2F4C67 } else { 0x222D38 }))
             .center()
             .help(format!("Environment: {env_label}"))
-            .child(mono(&env_up, 10., if running { PRIMARY } else { WHITE }))
+            .child(mono(&env_up, 9.5, if running { PRIMARY } else { WHITE }))
             .absolute(x, 6.),
     );
     x += env_w + 10.;
-    let avail_w = (w - x - 124.).max(120.);
+    let avail_w = (w - x - 140.).max(120.);
     let run_w = if box_name.is_empty() {
         avail_w
     } else {
-        (run_id.len() as f32 * 7.6 + 6.).min(avail_w * 0.62)
+        (run_id.len() as f32 * 8.4 + 10.).min(avail_w * 0.62)
     };
     bar = bar.child(
-        mono(run_id, 13., WHITE)
+        display(run_id, 14.5, WHITE)
             .w(run_w)
             .truncate_fade()
             .help(format!("Run ID: {run_id}"))
-            .absolute(x, 7.),
+            .absolute(x, 5.),
     );
     if !box_name.is_empty() {
         let bx = x + run_w + 6.;
         let bw = (avail_w - run_w - 14.).max(40.);
         bar = bar
-            .child(mono("·", 12., MUTED).absolute(bx, 7.))
+            .child(mono("·", 12., 0x4C5B6E).absolute(bx, 7.))
             .child(
-                mono(box_name, 12., MUTED)
+                mono(box_name, 11.5, MUTED)
                     .w(bw)
                     .truncate_fade()
                     .help(format!("Box: {box_name}"))
                     .absolute(bx + 12., 7.),
             );
+    }
+    if let Some(sev) = s.index.run_alerts.get(&s.data.focus) {
+        let run_alert_n = s
+            .index
+            .alerts
+            .iter()
+            .filter(|a| a.run_hash == s.data.focus)
+            .count()
+            .max(1);
+        let txt = format!("{run_alert_n} alert{}", if run_alert_n == 1 { "" } else { "s" });
+        let txt_col = if sev == "error" { ROSE } else { GOLD };
+        bar = bar.child(
+            el().size(98., 20.)
+                .radius(4.)
+                .fill(c(if sev == "error" { 0x2E1519 } else { 0x2A2212 }))
+                .border(1., c(if sev == "error" { 0x6B3035 } else { 0x69542F }))
+                .hover_fill(c(if sev == "error" { 0x3D1D22 } else { 0x3A2E19 }))
+                .help("Active alert on this run — click to inspect Alerts".to_owned())
+                .child(alert_icon(sev, 11.).absolute(12., 4.5))
+                .child(mono(txt, 10.5, txt_col).absolute(29., 3.5))
+                .on_press(|s: &mut State| {
+                    s.alerts_open = true;
+                    s.boxes_open = false;
+                })
+                .absolute(w - 114., 5.),
+        );
     }
 
     let score = s.score(r);
@@ -432,9 +505,9 @@ pub fn vitals_strip(s: &State, w: f32) -> El {
     let y2 = 31.;
     let mut sx = 16.;
     bar = bar
-        .child(mono("SCORE", 10.5, MUTED).absolute(sx, y2 + 3.))
-        .child(mono(&score, 15., WHITE).absolute(sx + 44., y2));
-    sx += 44. + (score.len() as f32 * 9.5).max(52.) + 18.;
+        .child(mono("SCORE", 10., MUTED).absolute(sx, y2 + 4.))
+        .child(display(&score, 18., WHITE).absolute(sx + 42., y2 - 2.));
+    sx += 42. + (score.len() as f32 * 10.8).max(56.) + 18.;
 
     if let (Some(cur), Some(tot)) = (steps_val, total_val) {
         let pct = (cur / tot).clamp(0.0, 1.0) as f32;
@@ -608,11 +681,10 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
         })
         .collect();
     let cols = 4;
-    let pad = 12.;
-    let gap = 8.;
-    let inner_w = (w - pad * 2.).max(200.);
-    let width = (inner_w - gap * (cols - 1) as f32) / cols as f32;
-    let available = (height - 38. - pad * 0.5).max(40.);
+    let inner_w = w.max(200.);
+    let width = inner_w / cols as f32;
+    let available = (height - 38.).max(40.);
+    view = view.child(el().size(w, 1.).fill(c(0x16202B)).absolute(0., 37.));
     if s.data.focus.is_empty() && runs.is_empty() {
         let msg = if !s.selection.hidden.is_empty() {
             "All runs are hidden — click Restore in the sidebar"
@@ -626,10 +698,10 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
                 .absolute(0., 38.),
         );
     }
-    let h = ((available - gap * 2.) / 3.).clamp(66., 84.);
+    let h = (available / 3.).clamp(66., 84.);
     let mut grid = scroll("metric-wall", inner_w, available);
     for chunk in keys.chunks(cols) {
-        let mut row = el().size(inner_w, h + gap);
+        let mut row = el().size(inner_w, h);
         for (i, key) in chunk.iter().enumerate() {
             let data = &s.data.series[key];
             let drop_target = s.wall.drag_over.as_deref() == Some(key.as_str());
@@ -644,6 +716,16 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
                 .and_then(|r| s.value(r, key))
                 .map(f32::to_bits)
                 .unwrap_or(0);
+            let alert_sev_rank: u8 = match s
+                .index
+                .metric_alerts
+                .get(&(s.data.focus.clone(), key.clone()))
+                .map(|a| a.severity.as_str())
+            {
+                Some("error") => 2,
+                Some("warn") => 1,
+                _ => 0,
+            };
             let spec = (
                 s.data.focus.clone(),
                 width,
@@ -655,6 +737,7 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
                 loading,
                 s.metric_gen(key),
                 cur_bits,
+                alert_sev_rank,
             );
             let cell = slot.get(spec, || {
                 let line = data
@@ -662,9 +745,9 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
                     .map_or(&[][..], Vec::as_slice);
                 tile(s, key, line, width, h, drop_target)
             });
-            row = row.child(cell.clone().absolute(i as f32 * (width + gap), 0.));
+            row = row.child(cell.clone().absolute(i as f32 * width, 0.));
         }
         grid = grid.child(row);
     }
-    view.child(grid.absolute(pad, 38.))
+    view.child(grid.absolute(0., 38.))
 }

@@ -27,59 +27,107 @@ pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
         );
 
     if !s.auth {
-        // First-class Environment Switcher: Home | craftax | nethack ...
+        // Spatial breadcrumb + environment switcher
         let mut x = 144.;
-        let home_on = s.active_env.is_none();
-        let home_w = 52.;
-        bar = bar.child(
-            el().size(home_w, 24.)
-                .no_window_drag()
-                .radius(4.)
-                .fill(c(if home_on { HIGHEST } else { BG }))
-                .border(1., c(if home_on { 0x375570 } else { BG }))
-                .hover_fill(c(RAISED))
-                .center()
-                .key("env-home")
-                .role("button")
-                .focusable(true)
-                .child(label("Home", 12.5, if home_on { WHITE } else { MUTED }))
-                .on_press(|s: &mut State| s.enter_home())
-                .absolute(x, 9.),
-        );
-        x += home_w + 4.;
-
-        for es in s.index.all_envs.iter().take(4) {
-            let active = s.active_env.as_deref() == Some(es.name.as_str());
-            let has_live = es.active > 0;
-            let ew = (es.name.len() as f32 * 7.2 + if has_live { 26. } else { 18. }).max(58.);
-            let env_owned = es.name.clone();
-            let mut btn = el()
-                .size(ew, 24.)
-                .no_window_drag()
-                .radius(4.)
-                .fill(c(if active { 0x1D3347 } else { PANEL }))
-                .border(1., c(if active { 0x375570 } else { EDGE }))
-                .hover_fill(c(RAISED))
-                .key(format!("env-{}", es.name))
-                .role("button")
-                .focusable(true)
-                .help(format!(
-                    "{} · {} runs · {} live{}",
-                    es.name,
-                    es.runs,
-                    es.active,
-                    es.best_score.map(|v| format!(" · best {}", num(v))).unwrap_or_default()
-                ))
-                .on_press(move |s: &mut State| s.enter_env(&env_owned, None));
-            if has_live {
-                btn = btn
-                    .child(rect(5., 5., PRIMARY, 2.5).absolute(8., 9.5))
-                    .child(mono(&es.name, 11.5, if active { WHITE } else { MUTED }).absolute(17., 5.));
-            } else {
-                btn = btn.center().child(mono(&es.name, 11.5, if active { WHITE } else { MUTED }));
+        if let Some(ref cur_env) = s.active_env {
+            bar = bar
+                .child(
+                    el().size(48., 24.)
+                        .no_window_drag()
+                        .radius(4.)
+                        .hover_fill(c(RAISED))
+                        .center()
+                        .key("env-home")
+                        .role("button")
+                        .focusable(true)
+                        .child(label("Home", 12., MUTED))
+                        .on_press(|s: &mut State| s.enter_home())
+                        .absolute(x, 9.),
+                )
+                .child(mono("›", 12., 0x4C5B6E).absolute(x + 51., 13.));
+            x += 64.;
+            for es in s.index.all_envs.iter().take(4) {
+                let active = cur_env == &es.name;
+                let has_live = es.active > 0;
+                let ew = (es.name.len() as f32 * 7.2 + if has_live { 26. } else { 18. }).max(58.);
+                let env_owned = es.name.clone();
+                let mut btn = el()
+                    .size(ew, 24.)
+                    .no_window_drag()
+                    .radius(4.)
+                    .fill(c(if active { 0x1A2E42 } else { BG }))
+                    .border(1., c(if active { 0x375570 } else { BG }))
+                    .hover_fill(c(RAISED))
+                    .key(format!("env-{}", es.name))
+                    .role("button")
+                    .focusable(true)
+                    .help(format!(
+                        "{} · {} runs · {} live{}",
+                        es.name,
+                        es.runs,
+                        es.active,
+                        es.best_score.map(|v| format!(" · best {}", num(v))).unwrap_or_default()
+                    ))
+                    .on_press(move |s: &mut State| s.enter_env(&env_owned, None));
+                if has_live {
+                    btn = btn
+                        .child(rect(5., 5., PRIMARY, 2.5).absolute(8., 9.5))
+                        .child(mono(&es.name, 11.5, if active { WHITE } else { MUTED }).absolute(17., 5.));
+                } else {
+                    btn = btn.center().child(mono(&es.name, 11.5, if active { WHITE } else { MUTED }));
+                }
+                bar = bar.child(btn.absolute(x, 9.));
+                x += ew + 3.;
             }
-            bar = bar.child(btn.absolute(x, 9.));
-            x += ew + 4.;
+        } else {
+            let home_w = 52.;
+            bar = bar.child(
+                el().size(home_w, 24.)
+                    .no_window_drag()
+                    .radius(4.)
+                    .fill(c(HIGHEST))
+                    .border(1., c(0x375570))
+                    .hover_fill(c(RAISED))
+                    .center()
+                    .key("env-home")
+                    .role("button")
+                    .focusable(true)
+                    .child(label("Home", 12., WHITE))
+                    .on_press(|s: &mut State| s.enter_home())
+                    .absolute(x, 9.),
+            );
+            x += home_w + 6.;
+            for es in s.index.all_envs.iter().take(4) {
+                let has_live = es.active > 0;
+                let ew = (es.name.len() as f32 * 7.2 + if has_live { 26. } else { 18. }).max(58.);
+                let env_owned = es.name.clone();
+                let mut btn = el()
+                    .size(ew, 24.)
+                    .no_window_drag()
+                    .radius(4.)
+                    .fill(c(BG))
+                    .hover_fill(c(RAISED))
+                    .key(format!("env-{}", es.name))
+                    .role("button")
+                    .focusable(true)
+                    .help(format!(
+                        "Enter {} · {} runs · {} live{}",
+                        es.name,
+                        es.runs,
+                        es.active,
+                        es.best_score.map(|v| format!(" · best {}", num(v))).unwrap_or_default()
+                    ))
+                    .on_press(move |s: &mut State| s.enter_env(&env_owned, None));
+                if has_live {
+                    btn = btn
+                        .child(rect(5., 5., PRIMARY, 2.5).absolute(8., 9.5))
+                        .child(mono(&es.name, 11.5, MUTED).absolute(17., 5.));
+                } else {
+                    btn = btn.center().child(mono(&es.name, 11.5, MUTED));
+                }
+                bar = bar.child(btn.absolute(x, 9.));
+                x += ew + 3.;
+            }
         }
 
         // Scoped sub-tabs appear ONLY when inside an environment!
@@ -185,63 +233,64 @@ pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
 
         let mut cursor_x = live_x - 8.;
         let active_n = s.index.active_alerts;
-        let show_hist = !s.dismissed_hist_drops && s.index.hist_drops > 0;
-        let has_any = active_n > 0 || show_hist || !s.index.alerts.is_empty();
-        if active_n > 0 || show_hist {
-            let (badge_txt, fill_col, border_col, txt_col) = if active_n > 0 {
-                (
-                    format!("⚠ {} alert{}", active_n, if active_n == 1 { "" } else { "s" }),
-                    0x3B1B1E,
-                    0x5E2C30,
-                    ROSE,
-                )
+        let has_err = s.index.active_error_alerts > 0;
+        let (badge_txt, fill_col, border_col, hover_col, txt_col, sev_str, show_icon) =
+            if active_n > 0 {
+                if has_err {
+                    (
+                        format!("{active_n} alert{}", if active_n == 1 { "" } else { "s" }),
+                        0x3B1B1E,
+                        0x6B3035,
+                        0x4E2327,
+                        ROSE,
+                        "error",
+                        true,
+                    )
+                } else {
+                    (
+                        format!("{active_n} alert{}", if active_n == 1 { "" } else { "s" }),
+                        0x2B2112,
+                        0x5A4320,
+                        0x3B2D18,
+                        GOLD,
+                        "warn",
+                        true,
+                    )
+                }
             } else {
                 (
-                    format!("{} hist drop{}", s.index.hist_drops, if s.index.hist_drops == 1 { "" } else { "s" }),
+                    "Alerts".to_owned(),
                     PANEL,
                     EDGE,
+                    RAISED,
                     MUTED,
+                    "info",
+                    false,
                 )
             };
-            let drop_w = badge_txt.len() as f32 * 6.8 + 18.;
-            cursor_x -= drop_w;
-            bar = bar.child(
-                el().size(drop_w, 24.)
-                    .no_window_drag()
-                    .radius(4.)
-                    .fill(c(fill_col))
-                    .border(1., c(border_col))
-                    .hover_fill(c(if active_n > 0 { 0x4E2327 } else { RAISED }))
-                    .help("Click to inspect active IR alerts and telemetry drops".to_owned())
-                    .child(mono(badge_txt, 11.5, txt_col).absolute(9., 5.))
-                    .on_press(|s: &mut State| {
-                        s.alerts_open = !s.alerts_open;
-                        s.boxes_open = false;
-                    })
-                    .absolute(cursor_x, 9.),
-            );
-            cursor_x -= 10.;
-        } else if has_any {
-            let badge_txt = "Alerts";
-            let drop_w = 58.;
-            cursor_x -= drop_w;
-            bar = bar.child(
-                el().size(drop_w, 24.)
-                    .no_window_drag()
-                    .radius(4.)
-                    .fill(c(PANEL))
-                    .border(1., c(EDGE))
-                    .hover_fill(c(RAISED))
-                    .help("Click to view ViewSpec IR alert rules & historical drops".to_owned())
-                    .child(mono(badge_txt, 11., MUTED).absolute(9., 5.))
-                    .on_press(|s: &mut State| {
-                        s.alerts_open = !s.alerts_open;
-                        s.boxes_open = false;
-                    })
-                    .absolute(cursor_x, 9.),
-            );
-            cursor_x -= 10.;
+        let drop_w = (badge_txt.len() as f32 * 6.8 + if show_icon { 30. } else { 18. }).max(58.);
+        cursor_x -= drop_w;
+        let mut alert_btn = el()
+            .size(drop_w, 24.)
+            .no_window_drag()
+            .radius(4.)
+            .fill(c(fill_col))
+            .border(1., c(border_col))
+            .hover_fill(c(hover_col))
+            .help("View, inspect, or clear ViewSpec IR alerts & drops".to_owned())
+            .on_press(|s: &mut State| {
+                s.alerts_open = !s.alerts_open;
+                s.boxes_open = false;
+            });
+        if show_icon {
+            alert_btn = alert_btn
+                .child(alert_icon(sev_str, 12.).absolute(8., 6.))
+                .child(mono(badge_txt, 11.5, txt_col).absolute(24., 5.));
+        } else {
+            alert_btn = alert_btn.center().child(mono(badge_txt, 11., txt_col));
         }
+        bar = bar.child(alert_btn.absolute(cursor_x, 9.));
+        cursor_x -= 10.;
 
         let summary = if !s.error.is_empty() && !starting {
             short(&s.error, 30)

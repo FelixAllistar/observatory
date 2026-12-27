@@ -11,7 +11,7 @@ pub struct PlotCache {
     pub star_hi: Slot<(plots::StarKey, usize), Option<El>>,
     pub dag: Slot<overview::DagKey, overview::DagGraph>,
     pub dag_edges: Slot<overview::DagEdgeKey, (El, Vec<(f32, f32, String)>)>,
-    pub tiles: std::collections::BTreeMap<String, Slot<(String, f32, f32, bool, bool, u32, bool, bool, u64, u32), El>>,
+    pub tiles: std::collections::BTreeMap<String, Slot<(String, f32, f32, bool, bool, u32, bool, bool, u64, u32, u8), El>>,
 }
 
 pub struct Slot<K, V>(Option<(K, V)>);
@@ -57,8 +57,10 @@ pub struct LineageOffset {
 
 #[derive(Clone, Debug)]
 pub struct AlertItem {
+    pub key: String,
     pub severity: String, // "error" | "warn" | "info"
     pub title: String,
+    pub metric: String,
     pub detail: String,
     pub run_hash: String,
     pub run_id: String,
@@ -76,7 +78,9 @@ pub struct RunIndex {
     pub lineage_offsets: std::collections::BTreeMap<String, LineageOffset>,
     pub alerts: Vec<AlertItem>,
     pub active_alerts: usize,
-    pub hist_drops: u64,
+    pub active_error_alerts: usize,
+    pub run_alerts: std::collections::BTreeMap<String, String>,
+    pub metric_alerts: std::collections::BTreeMap<(String, String), AlertItem>,
     pub sidebar_items: Vec<SidebarItem>,
     pub sweep_map: std::collections::BTreeMap<String, sweeps::SweepSummary>,
     pub filters: [Vec<String>; 4],
@@ -224,29 +228,53 @@ impl RunIndex {
         );
         index.axes.extend(config);
         index.lineage_offsets = compute_lineage_offsets(all, &s.data.experiments);
-        let (alerts, active_alerts, hist_drops) = evaluate_alerts(s, all);
+        let (alerts, active_alerts, active_error_alerts, run_alerts, metric_alerts) =
+            evaluate_alerts(s, all);
         index.alerts = alerts;
         index.active_alerts = active_alerts;
-        index.hist_drops = hist_drops;
+        index.active_error_alerts = active_error_alerts;
+        index.run_alerts = run_alerts;
+        index.metric_alerts = metric_alerts;
         index
     }
 }
 
-fn evaluate_alerts(s: &State, runs: &[Value]) -> (Vec<AlertItem>, usize, u64) {
+fn sev_rank(s: &str) -> u8 {
+    match s {
+        "error" => 2,
+        "warn" => 1,
+        _ => 0,
+    }
+}
+
+fn evaluate_alerts(
+    s: &State,
+    runs: &[Value],
+) -> (
+    Vec<AlertItem>,
+    usize,
+    usize,
+    std::collections::BTreeMap<String, String>,
+    std::collections::BTreeMap<(String, String), AlertItem>,
+) {
     let mut alerts: Vec<AlertItem> = Vec::new();
     let mut active_alerts = 0usize;
-    let mut hist_drops = 0u64;
+    let mut active_error_alerts = 0usize;
+    let mut run_alerts: std::collections::BTreeMap<String, String> = Default::default();
+    let mut metric_alerts: std::collections::BTreeMap<(String, String), AlertItem> =
+        Default::default();
     let scope_env = s.active_env.as_deref();
 
     // Parse ViewSpec IR alert rules (if defined in global/env/run ViewSpec JSON)
-    let mut rules: Vec<(String, String, String, f32, String, bool)> = Vec::new();
+    let mut rules: Vec<(String, String, String, String, f32, String, bool)> = Vec::new();
     if let Some(arr) = s
         .data
         .view_spec
         .as_ref()
         .and_then(|v| v["alerts"].as_array())
     {
-        for r in arr {
+        for (ri, r) in arr.iter().enumerate() {
+            let rid = field(r, "id");
             let label = field(r, "label");
             let metric = field(r, "metric");
             let op = field(r, "op");
@@ -262,7 +290,13 @@ fn evaluate_alerts(s: &State, runs: &[Value]) -> (Vec<AlertItem>, usize, u64) {
                 _ => "warn",
             };
             let only_active = r["only_active"].as_bool().unwrap_or(true);
+            let rule_id = if rid.is_empty() {
+                format!("rule_{ri}_{metric}")
+            } else {
+                rid.to_owned()
+            };
             rules.push((
+                rule_id,
                 if label.is_empty() { metric.to_owned() } else { label.to_owned() },
                 metric.to_owned(),
                 op.to_owned(),
@@ -272,6 +306,38 @@ fn evaluate_alerts(s: &State, runs: &[Value]) -> (Vec<AlertItem>, usize, u64) {
             ));
         }
     }
+
+    let mut push_alert = |item: AlertItem| {
+        if s.dismissed_alerts.contains(&item.key) {
+            return;
+        }
+        active_alerts += 1;
+        if item.severity == "error" {
+            active_error_alerts += 1;
+        }
+        if item.active || item.key.contains(":ir:") || item.severity == "error" {
+            run_alerts
+                .entry(item.run_hash.clone())
+                .and_modify(|cur| {
+                    if sev_rank(&item.severity) > sev_rank(cur) {
+                        *cur = item.severity.clone();
+                    }
+                })
+                .or_insert_with(|| item.severity.clone());
+        }
+        if !item.metric.is_empty() && (item.active || item.key.contains(":ir:")) {
+            let mk = (item.run_hash.clone(), item.metric.clone());
+            metric_alerts
+                .entry(mk)
+                .and_modify(|cur| {
+                    if sev_rank(&item.severity) > sev_rank(&cur.severity) {
+                        *cur = item.clone();
+                    }
+                })
+                .or_insert_with(|| item.clone());
+        }
+        alerts.push(item);
+    };
 
     for r in runs {
         if s.selection.hidden.contains(id(r)) {
@@ -287,27 +353,26 @@ fn evaluate_alerts(s: &State, runs: &[Value]) -> (Vec<AlertItem>, usize, u64) {
         let rid = field(r, "run_id").to_owned();
         let is_live = r["status"] == "running";
         let drops = r["drops"].as_u64().unwrap_or(0);
-        if drops > 0 {
-            if is_live {
-                active_alerts += 1;
-            } else {
-                hist_drops += drops;
-            }
-            alerts.push(AlertItem {
-                severity: if is_live { "error" } else { "info" }.into(),
+        if is_live && drops > 0 {
+            push_alert(AlertItem {
+                key: format!("{hash}:drops:{drops}"),
+                severity: "error".into(),
                 title: format!("{drops} telemetry drop{}", if drops == 1 { "" } else { "s" }),
-                detail: format!("{} ({})", if is_live { "live" } else { field(r, "status") }, field(r, "box")),
+                metric: "SPS".into(),
+                detail: format!("live · {}", field(r, "box")),
                 run_hash: hash.clone(),
                 run_id: rid.clone(),
                 env: r_env.to_owned(),
-                active: is_live,
+                active: true,
             });
         }
         if matches!(r["status"].as_str(), Some("nan" | "sig")) {
             let st = field(r, "status");
-            alerts.push(AlertItem {
+            push_alert(AlertItem {
+                key: format!("{hash}:status:{st}"),
                 severity: "warn".into(),
                 title: format!("Run ended with {st}"),
+                metric: "env/score".into(),
                 detail: format!("steps {}", num(r["latest_steps"].as_u64().unwrap_or(0) as f32)),
                 run_hash: hash.clone(),
                 run_id: rid.clone(),
@@ -315,7 +380,7 @@ fn evaluate_alerts(s: &State, runs: &[Value]) -> (Vec<AlertItem>, usize, u64) {
                 active: false,
             });
         }
-        for (lbl, metric, op, thr, sev, only_active) in &rules {
+        for (rule_id, lbl, metric, op, thr, sev, only_active) in &rules {
             if *only_active && !is_live {
                 continue;
             }
@@ -330,12 +395,11 @@ fn evaluate_alerts(s: &State, runs: &[Value]) -> (Vec<AlertItem>, usize, u64) {
                 _ => false,
             };
             if hit {
-                if is_live {
-                    active_alerts += 1;
-                }
-                alerts.push(AlertItem {
+                push_alert(AlertItem {
+                    key: format!("{hash}:ir:{rule_id}"),
                     severity: sev.clone(),
                     title: lbl.clone(),
+                    metric: metric.clone(),
                     detail: format!("{metric} = {} ({op} {})", num(val), num(*thr)),
                     run_hash: hash.clone(),
                     run_id: rid.clone(),
@@ -348,10 +412,10 @@ fn evaluate_alerts(s: &State, runs: &[Value]) -> (Vec<AlertItem>, usize, u64) {
     alerts.sort_by(|a, b| {
         b.active
             .cmp(&a.active)
-            .then_with(|| (a.severity != "error").cmp(&(b.severity != "error")))
+            .then_with(|| sev_rank(&b.severity).cmp(&sev_rank(&a.severity)))
             .then_with(|| a.run_id.cmp(&b.run_id))
     });
-    (alerts, active_alerts, hist_drops)
+    (alerts, active_alerts, active_error_alerts, run_alerts, metric_alerts)
 }
 
 pub fn compute_lineage_offsets(

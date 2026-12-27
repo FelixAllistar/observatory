@@ -196,9 +196,15 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                     .center()
                     .child(sweep_icon(sw_color, any_on));
                 let running = sw.active_count > 0;
+                let sw_alert: Option<&str> = sw
+                    .runs
+                    .iter()
+                    .filter_map(|&ri| s.index.run_alerts.get(id(&s.data.runs[ri])).map(String::as_str))
+                    .max_by_key(|sev| if *sev == "error" { 2u8 } else { 1u8 });
+                let has_right_badge = running || sw_alert.is_some();
                 let ink = if any_on { WHITE } else { MUTED };
                 let avail = SIDE_W - 44.;
-                let name_w = avail - if running { 76. } else { 64. };
+                let name_w = avail - if has_right_badge { 76. } else { 64. };
                 let sub = if running {
                     format!("{} live · {} trials", sw.active_count, sw.runs.len())
                 } else if let Some(max_r) = sw.max_runs {
@@ -259,8 +265,27 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                     .child(chevron.absolute(3., 0.))
                     .child(icon.absolute(20., 0.))
                     .child(info.absolute(40., 0.));
-                if running {
-                    row = row.child(live_spinner(10.).absolute(SIDE_W - 19., 18.));
+                match (running, sw_alert) {
+                    (true, Some(sev)) => {
+                        row = row
+                            .child(live_spinner(9.).absolute(SIDE_W - 19., 10.))
+                            .child(
+                                alert_icon(sev, 10.5)
+                                    .help("Active alert in this sweep".to_owned())
+                                    .absolute(SIDE_W - 19.5, 25.),
+                            );
+                    }
+                    (true, None) => {
+                        row = row.child(live_spinner(10.).absolute(SIDE_W - 19., 18.));
+                    }
+                    (false, Some(sev)) => {
+                        row = row.child(
+                            alert_icon(sev, 11.)
+                                .help("Active alert in this sweep".to_owned())
+                                .absolute(SIDE_W - 19.5, 17.),
+                        );
+                    }
+                    (false, None) => {}
                 }
                 row.key(format!("sw-{sw_key}"))
             }
@@ -297,9 +322,11 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                     };
                     (field(r, "run_id").to_owned(), sub.to_owned())
                 };
+                let run_alert = s.index.run_alerts.get(&hash).map(String::as_str);
+                let has_right_badge = running || run_alert.is_some();
                 let ink = if on { WHITE } else { MUTED };
                 let avail = SIDE_W - info_x - 4.;
-                let name_w = avail - if running { 76. } else { 64. };
+                let name_w = avail - if has_right_badge { 76. } else { 64. };
                 let ctrl_hash = hash.clone();
                 let shift_hash = hash.clone();
                 let info = el()
@@ -361,12 +388,35 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                             .absolute(11., 0.),
                     );
                 }
-                if running {
-                    row = row.child(
-                        live_spinner(10.)
-                            .help("Actively streaming".to_owned())
-                            .absolute(SIDE_W - 19., 18.),
-                    );
+                match (running, run_alert) {
+                    (true, Some(sev)) => {
+                        row = row
+                            .child(
+                                live_spinner(9.)
+                                    .help("Actively streaming".to_owned())
+                                    .absolute(SIDE_W - 19., 10.),
+                            )
+                            .child(
+                                alert_icon(sev, 10.5)
+                                    .help("Active alert on this run — open Alerts to inspect".to_owned())
+                                    .absolute(SIDE_W - 19.5, 25.),
+                            );
+                    }
+                    (true, None) => {
+                        row = row.child(
+                            live_spinner(10.)
+                                .help("Actively streaming".to_owned())
+                                .absolute(SIDE_W - 19., 18.),
+                        );
+                    }
+                    (false, Some(sev)) => {
+                        row = row.child(
+                            alert_icon(sev, 11.)
+                                .help("Active alert on this run — open Alerts to inspect".to_owned())
+                                .absolute(SIDE_W - 19.5, 17.),
+                        );
+                    }
+                    (false, None) => {}
                 }
                 row.key(format!("run-{pos}"))
             }
