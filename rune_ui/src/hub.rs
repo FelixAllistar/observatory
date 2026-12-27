@@ -439,7 +439,7 @@ impl Hub {
         grid_metrics: Vec<String>,
         baseline: Option<String>,
         prev_view: Option<(String, String, Option<Value>)>,
-        selection: super::Selection,
+        mut selection: super::Selection,
         previous: Option<std::sync::Arc<[u8]>>,
     ) -> Result<Option<Data>> {
         // /runs is itself authenticated (401). Its descriptions include point
@@ -527,6 +527,7 @@ impl Hub {
                 .then_with(|| id(a).cmp(id(b)))
         });
         let boxes = if boxes_known { box_list.len() } else { 0 };
+        selection.active_sweeps = super::compute_active_sweeps(&runs, &selection.hidden);
         let scope = active_env.as_deref();
         let keys = runs
             .iter()

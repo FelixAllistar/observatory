@@ -441,14 +441,17 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
     }
 
     // Running filter pill + All / None quick toggles
+    // Finished trials belonging to an actively running sweep count as running so
+    // the full active sweep remains comparable in the sidebar and leaderboard.
     let run_only = s.index.visible.iter().all(|&i| {
         let r = &s.data.runs[i];
         let on = !s.selection.excluded.contains(id(r));
-        on == (r["status"] == "running")
+        on == s.selection.is_running_or_active_sweep(r)
     }) && s.index.active > 0;
     side = side
         .child(
             pill("Running", 66., run_only)
+                .help("Select live runs and all trials of active sweeps".to_owned())
                 .on_press(|s: &mut State| {
                     let ids: Vec<_> = s
                         .index
@@ -456,7 +459,7 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                         .iter()
                         .map(|&i| {
                             let r = &s.data.runs[i];
-                            (id(r).to_string(), r["status"] == "running")
+                            (id(r).to_string(), s.selection.is_running_or_active_sweep(r))
                         })
                         .collect();
                     for (key, active) in ids {

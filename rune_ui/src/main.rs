@@ -206,8 +206,19 @@ struct Selection {
     excluded: BTreeSet<String>,
     hidden: BTreeSet<String>,
     hide_smoke: bool,
+    active_sweeps: BTreeSet<String>,
+}
+fn compute_active_sweeps(runs: &[Value], hidden: &BTreeSet<String>) -> BTreeSet<String> {
+    runs.iter()
+        .filter(|r| !hidden.contains(id(r)) && r["status"] == "running")
+        .filter_map(sweeps::sweep_id)
+        .collect()
 }
 impl Selection {
+    fn is_running_or_active_sweep(&self, r: &Value) -> bool {
+        r["status"] == "running"
+            || sweeps::sweep_id(r).is_some_and(|sw| self.active_sweeps.contains(&sw))
+    }
     fn visible(&self, r: &Value) -> bool {
         self.visible_in(r, None)
     }
@@ -218,7 +229,7 @@ impl Selection {
             }
         }
         let smoke = self.hide_smoke
-            && r["status"] != "running"
+            && !self.is_running_or_active_sweep(r)
             && r["latest_steps"].as_u64().unwrap_or(0) < 1_000_000;
         !smoke
             && !self.hidden.contains(id(r))
@@ -226,7 +237,12 @@ impl Selection {
                 .iter()
                 .zip(&self.filters)
                 .enumerate()
-                .all(|(i, (k, v))| (i == 0 && active_env.is_some()) || v.is_empty() || attr(r, k) == *v)
+                .all(|(i, (k, v))| {
+                    (i == 0 && active_env.is_some())
+                        || v.is_empty()
+                        || (i == 2 && v == "running" && self.is_running_or_active_sweep(r))
+                        || attr(r, k) == *v
+                })
             && (self.search.is_empty()
                 || ["run_id", "run_hash", "env", "host", "box", "sweep"]
                     .iter()
@@ -718,6 +734,8 @@ impl State {
                 }
                 if demoted {
                     self.runs_gen = self.runs_gen.wrapping_add(1);
+                    self.selection.active_sweeps =
+                        compute_active_sweeps(&self.data.runs, &self.selection.hidden);
                     self.index = cache::RunIndex::build(self);
                     changed = true;
                 }
@@ -864,6 +882,8 @@ impl State {
                 }
                 d.series = merged;
                 self.data = d;
+                self.selection.active_sweeps =
+                    compute_active_sweeps(&self.data.runs, &self.selection.hidden);
                 // On initial load with many runs, select only live runs (up to 6) + focused run
                 // (+ pinned baseline) so Inspect & Curves stay crisp instead of 170-line spaghetti.
                 // Constellation independently defaults to `All env` so all runs still appear there.
@@ -1489,6 +1509,8 @@ impl State {
     }
     fn selection_changed(&mut self) {
         self.page = 0;
+        self.selection.active_sweeps =
+            compute_active_sweeps(&self.data.runs, &self.selection.hidden);
         self.index = cache::RunIndex::build(self);
         if self.tab <= 3 {
             self.refresh()
@@ -1778,6 +1800,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.alerts_open {
         root = root.child(alerts_overlay(s, width, height));
     }
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut frame = el()
         .w_full()
         .h_full()
@@ -2401,6 +2424,28 @@ fn focused_env(s: &State) -> &str {
         .find(|r| id(r) == s.data.focus)
         .map(|r| field(r, "env"))
         .unwrap_or("")
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn running_filter_keeps_finished_trials_of_active_sweep() {
+    use serde_json::json;
+    let runs = vec![
+        json!({"run_hash":"a0","run_id":"sweep_1798000000000_0000","env":"craftax","status":"done","latest_steps":2_000_000_000u64,"cfg":{"sweep.history_path":"logs/active_sw.history"}}),
+        json!({"run_hash":"a1","run_id":"sweep_1798000000000_0001","env":"craftax","status":"running","latest_steps":500_000_000u64,"cfg":{"sweep.history_path":"logs/active_sw.history"}}),
+        json!({"run_hash":"b0","run_id":"sweep_1797000000000_0000","env":"craftax","status":"done","latest_steps":2_000_000_000u64,"cfg":{"sweep.history_path":"logs/finished_sw.history"}}),
+        json!({"run_hash":"s0","run_id":"standalone_done","env":"craftax","status":"done","latest_steps":2_000_000_000u64,"cfg":{}}),
+    ];
+    let mut sel = Selection::default();
+    sel.filters[2] = "running".into();
+    sel.active_sweeps = compute_active_sweeps(&runs, &sel.hidden);
+    // Finished trial of active sweep stays visible & counts as running
+    assert!(sel.visible_in(&runs[0], Some("craftax")));
+    assert!(sel.is_running_or_active_sweep(&runs[0]));
+    assert!(sel.visible_in(&runs[1], Some("craftax")));
+    // Finished trial of inactive sweep & standalone finished run are filtered out
+    assert!(!sel.visible_in(&runs[2], Some("craftax")));
+    assert!(!sel.visible_in(&runs[3], Some("craftax")));
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
