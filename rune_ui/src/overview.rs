@@ -847,7 +847,7 @@ pub fn render_env_strip(s: &State, w: f32, h: f32) -> El {
             .fill(c(if has_live { 0x101A24 } else { 0x0A1016 }))
             .border(1., c(if has_live { 0x2B445C } else { 0x1A2430 }))
             .hover_fill(c(RAISED))
-            .on_press(move |s: &mut State| s.enter_env(&env_owned, Some(1)));
+            .on_press(move |s: &mut State| s.enter_env(&env_owned, None));
         if has_live {
             tile = tile
                 .child(el().size(cw - 2., 2.).fill(c(PRIMARY)).absolute(1., 0.))
@@ -1214,7 +1214,7 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
         );
     }
 
-    let zoom = s.dag_zoom.clamp(0.55, 1.75);
+    let zoom = s.dag_zoom.clamp(0.18, 1.75);
     let node_w = 248. * zoom;
     let node_h = 74. * zoom;
     let col_gap = 128. * zoom;
@@ -1261,9 +1261,9 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
                     c(0x3B495C).alpha(0.55)
                 };
                 let stroke = if nodes[e.to].active || nodes[e.to].is_best {
-                    1.5
+                    (1.5 * zoom.sqrt()).clamp(0.85, 1.8)
                 } else {
-                    1.2
+                    (1.2 * zoom.sqrt()).clamp(0.7, 1.4)
                 };
                 let mut prev = p0;
                 for si in 1..=12 {
@@ -1281,8 +1281,8 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
                     shape = shape.segment(prev, cur, stroke, rune::LineCap::Round, col);
                     prev = cur;
                 }
-                let aw = 5.0 * zoom.min(1.15);
-                let ah = 3.0 * zoom.min(1.15);
+                let aw = 5.0 * zoom.clamp(0.35, 1.15);
+                let ah = 3.0 * zoom.clamp(0.35, 1.15);
                 shape = shape
                     .segment(p3, [p3[0] - aw, p3[1] - ah], stroke, rune::LineCap::Round, col)
                     .segment(p3, [p3[0] - aw, p3[1] + ah], stroke, rune::LineCap::Round, col);
@@ -1323,8 +1323,8 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
             if delta == 0.0 {
                 return false;
             }
-            let old_z = s.dag_zoom.clamp(0.55, 1.75);
-            let new_z = (old_z * 1.15_f32.powf(delta)).clamp(0.55, 1.75);
+            let old_z = s.dag_zoom.clamp(0.18, 1.75);
+            let new_z = (old_z * 1.18_f32.powf(delta)).clamp(0.18, 1.75);
             let ratio = new_z / old_z;
             s.dag_pan[0] = (ev.x - 20.) - ((ev.x - 20.) - s.dag_pan[0]) * ratio;
             s.dag_pan[1] = (ev.y - 14.) - ((ev.y - 14.) - s.dag_pan[1]) * ratio;
@@ -1418,9 +1418,7 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
             MUTED
         };
 
-        let title_x = if n.active { 24. } else { 11. };
         let badge_w = (right_txt.len() as f32 * 6.5 + 8.).clamp(42., 72.);
-        let title_w = (node_w - title_x - badge_w - 14.).max(40.);
 
         // Line 2: hypothesis or sub-info
         let mid_txt = if !n.hypothesis.is_empty() {
@@ -1451,50 +1449,75 @@ pub fn render_experiment_dag(s: &State, w: f32, h: f32) -> El {
         let mut box_el = el()
             .key(format!("dag-n-{i}"))
             .size(node_w, node_h)
-            .radius(4.)
+            .radius((4. * zoom).clamp(2., 5.))
             .fill(c(bg_col))
             .border(if is_sel { 1.5 } else { 1. }, c(border_col))
             .hover_fill(c(RAISED))
-            .child(
+            .help(format!("{} ({}) — double-click to inspect", n.label, n.status));
+        if zoom >= 0.28 {
+            let tx = if n.active && zoom >= 0.40 {
+                24. * zoom.min(1.0)
+            } else {
+                (11. * zoom).max(5.)
+            };
+            let bw = if zoom >= 0.42 {
+                (badge_w * zoom.min(1.0)).clamp(24., 72.)
+            } else {
+                0.
+            };
+            let tw = (node_w - tx - bw - (10. * zoom).max(4.)).max(16.);
+            box_el = box_el.child(
                 mono(
                     &n.label,
-                    (11.5 * zoom).clamp(9.5, 13.5),
+                    (11.5 * zoom).clamp(7.5, 13.5),
                     if n.is_external { MUTED } else { WHITE },
                 )
-                .w(title_w)
+                .w(tw)
                 .truncate_fade()
-                .absolute(title_x, 8. * zoom),
-            )
-            .child(
-                right(right_txt, (10.5 * zoom).clamp(9., 12.5), right_col, badge_w)
-                    .absolute(node_w - badge_w - 10., 9. * zoom),
-            )
-            .child(
-                label(mid_txt, (10. * zoom).clamp(8.5, 11.5), MUTED)
-                    .w(node_w - 22.)
-                    .truncate_fade()
-                    .absolute(11., 28. * zoom),
-            )
-            .child(
-                mono(
-                    chips_line,
-                    (9.5 * zoom).clamp(8., 11.),
-                    if !chips_src.is_empty() { ICE } else { MUTED },
-                )
-                .w(node_w - 22.)
-                .truncate_fade()
-                .absolute(11., 49. * zoom),
+                .absolute(tx, (8. * zoom).max(3.)),
             );
-        if let Some(bar_col) = accent_bar {
+            if zoom >= 0.42 {
+                box_el = box_el.child(
+                    right(
+                        right_txt,
+                        (10.5 * zoom).clamp(7.5, 12.5),
+                        right_col,
+                        bw,
+                    )
+                    .absolute(node_w - bw - (10. * zoom).max(4.), (9. * zoom).max(3.)),
+                );
+            }
+        }
+        if zoom >= 0.46 {
             box_el = box_el.child(
-                el().size(2.5, (node_h - 8.).max(8.))
-                    .radius(1.)
-                    .fill(c(bar_col))
-                    .absolute(1., 4.),
+                label(mid_txt, (10. * zoom).clamp(8., 11.5), MUTED)
+                    .w((node_w - 22. * zoom.min(1.0)).max(24.))
+                    .truncate_fade()
+                    .absolute(11. * zoom.min(1.0), 28. * zoom),
             );
         }
-        if n.active {
-            box_el = box_el.child(live_spinner((10. * zoom).clamp(8., 12.)).absolute(8., 10. * zoom));
+        if zoom >= 0.54 {
+            box_el = box_el.child(
+                mono(
+                    chips_line,
+                    (9.5 * zoom).clamp(7.5, 11.),
+                    if !chips_src.is_empty() { ICE } else { MUTED },
+                )
+                .w((node_w - 22. * zoom.min(1.0)).max(24.))
+                .truncate_fade()
+                .absolute(11. * zoom.min(1.0), 49. * zoom),
+            );
+        }
+        if let Some(bar_col) = accent_bar {
+            box_el = box_el.child(
+                el().size((2.5 * zoom.sqrt()).max(1.8), (node_h - (8. * zoom).max(2.)).max(4.))
+                    .radius(1.)
+                    .fill(c(bar_col))
+                    .absolute(1., (4. * zoom).max(1.)),
+            );
+        }
+        if n.active && zoom >= 0.40 {
+            box_el = box_el.child(live_spinner((10. * zoom).clamp(7., 12.)).absolute(8. * zoom.min(1.0), 10. * zoom));
         }
 
         let nid = n.id.clone();

@@ -346,8 +346,9 @@ struct State {
     selection_initialized: bool,
     cumulative_lineage: bool,
     constellation_all_env: bool,
-    grid_hover: Option<(usize, f32)>,
+    grid_hover: Option<(usize, f32, f32)>,
     active_env: Option<String>,
+    env_tabs: std::collections::BTreeMap<String, usize>,
     last_clicked_run: Option<String>,
     dag_env: String,
     dag_all_lineage: bool,
@@ -380,6 +381,7 @@ struct State {
     series_gen: std::collections::BTreeMap<String, u64>,
     sidebar_scroll: f32,
     menu: Option<Menu>,
+    menu_search: TextEdit,
     ctx_menu: Option<ContextMenu>,
     boxes_open: bool,
     alerts_open: bool,
@@ -458,14 +460,15 @@ impl State {
             view_cache: Default::default(),
             expanded_sweeps: Default::default(),
             focused_sweep: None,
-            sweep_sort_col: "score".into(),
-            sweep_sort_asc: false,
+            sweep_sort_col: "trial".into(),
+            sweep_sort_asc: true,
             baseline: saved.baseline,
             selection_initialized: false,
             cumulative_lineage: saved.cumulative_lineage.unwrap_or(true),
             constellation_all_env: true,
             grid_hover: None,
             active_env: active_env.clone(),
+            env_tabs: Default::default(),
             last_clicked_run: None,
             dag_env: String::new(),
             dag_all_lineage: false,
@@ -506,6 +509,7 @@ impl State {
             series_gen: Default::default(),
             sidebar_scroll: 0.,
             menu: None,
+            menu_search: TextEdit::new(""),
             ctx_menu: None,
             boxes_open: false,
             alerts_open: false,
@@ -1015,6 +1019,9 @@ impl State {
     fn apply_nav_spot(&mut self, spot: NavSpot) {
         self.active_env = spot.active_env;
         self.tab = spot.tab;
+        if let Some(ref e) = self.active_env {
+            self.env_tabs.insert(e.clone(), self.tab);
+        }
         self.focused_sweep = spot.focused_sweep;
         self.hover = None;
         self.grid_hover = None;
@@ -1100,6 +1107,9 @@ impl State {
         }
     }
     fn enter_home(&mut self) {
+        if let Some(ref cur) = self.active_env {
+            self.env_tabs.insert(cur.clone(), self.tab);
+        }
         self.active_env = None;
         self.tab = 0;
         self.focused_sweep = None;
@@ -1113,14 +1123,18 @@ impl State {
         self.refresh();
     }
     fn enter_env(&mut self, env_name: &str, target_tab: Option<usize>) {
+        if let Some(ref cur) = self.active_env {
+            self.env_tabs.insert(cur.clone(), self.tab);
+        }
         let changing = self.active_env.as_deref() != Some(env_name);
         self.active_env = Some(env_name.to_owned());
         self.dag_env = env_name.to_owned();
         if let Some(t) = target_tab {
             self.tab = t;
-        } else if changing && self.tab == 0 {
-            self.tab = 1;
+        } else if changing {
+            self.tab = self.env_tabs.get(env_name).copied().unwrap_or(1);
         }
+        self.env_tabs.insert(env_name.to_owned(), self.tab);
         self.focused_sweep = None;
         self.hover = None;
         self.grid_hover = None;
@@ -1197,6 +1211,9 @@ impl State {
             }
             self.data.focus = f.clone();
             self.resolve_metric_for_run(&f);
+        }
+        if let Some(ref e) = self.active_env {
+            self.env_tabs.insert(e.clone(), self.tab);
         }
         if tab != 1 {
             self.focused_sweep = None;
@@ -1295,6 +1312,9 @@ impl State {
         if go_inspect && self.tab == 0 {
             self.tab = 1;
         }
+        if let Some(ref e) = self.active_env {
+            self.env_tabs.insert(e.clone(), self.tab);
+        }
         self.index = cache::RunIndex::build(self);
         self.push_history();
         if self.tab == 1 || self.tab == 2 {
@@ -1382,12 +1402,15 @@ impl State {
                     self.selection.excluded.insert(h.to_owned());
                 }
             }
-            if let Some(&best_i) = sw.runs.first() {
+            if let Some(best_i) = sw.best_run_idx.or_else(|| sw.runs.first().copied()) {
                 let fh = id(&self.data.runs[best_i]).to_owned();
                 self.data.focus = fh.clone();
                 self.last_clicked_run = Some(fh.clone());
                 self.resolve_metric_for_run(&fh);
             }
+        }
+        if let Some(ref e) = self.active_env {
+            self.env_tabs.insert(e.clone(), self.tab);
         }
         self.index = cache::RunIndex::build(self);
         self.push_history();
@@ -1620,6 +1643,7 @@ impl State {
     }
     fn choose(&mut self, slot: Menu, v: String) {
         self.menu = None;
+        self.menu_search = TextEdit::new("");
         self.ctx_menu = None;
         self.page = 0;
         self.hover = None;
@@ -1691,9 +1715,8 @@ fn timer(h: AppHandle<State>) {
 }
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (w, h) = cx.window_size();
-    let scale = (w / 1280.).min(h / 800.).max(0.01);
-    let width = w / scale;
-    let height = h / scale;
+    let width = w.max(640.);
+    let height = h.max(420.);
     let mut layer = vec![];
     let mut root = rect(width, height, BG, 0.).child(chrome::header(s, width, cx).absolute(0., 0.));
     if s.auth {
@@ -1758,7 +1781,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
             _ => false,
         })
-        .child(root.scale(scale));
+        .child(root);
     #[cfg(not(target_arch = "wasm32"))]
     if !cx.is_maximized() {
         frame = chrome::edges(frame, w, h);

@@ -679,14 +679,14 @@ pub fn curves_grid(s: &State, runs: &[usize], _layer: &mut Vec<El>, width: f32, 
         if !built.focus_line.is_empty() {
             let xr = built.xr;
             let yr = built.yr;
-            if let Some((h_idx, sx)) = s.grid_hover {
+            if let Some((h_idx, sx, my)) = s.grid_hover {
                 if h_idx == idx && sx >= xr.0 && sx <= xr.1 {
-                    let hx = xr.frac(sx) * pw;
-                    cell = cell.child(rect(1., ph, MUTED, 0.).absolute(pl + hx, pt));
                     if let Some(pt_s) = at(&built.focus_line, sx) {
                         let hy = (1. - yr.frac(pt_s[3])) * ph;
-                        if hy >= 0. && hy <= ph {
+                        if hy >= 0. && hy <= ph && (hy - my).abs() <= 14.0 {
+                            let hx = xr.frac(sx) * pw;
                             cell = cell
+                                .child(rect(1., ph, MUTED, 0.).absolute(pl + hx, pt))
                                 .child(
                                     rect(7., 7., built.focus_color, 4.)
                                         .absolute(pl + hx - 3.5, pt + hy - 3.5),
@@ -714,10 +714,10 @@ pub fn curves_grid(s: &State, runs: &[usize], _layer: &mut Vec<El>, width: f32, 
                     .size(pw, ph)
                     .on_pointer_move_local(move |s: &mut State, p, _| {
                         let frac = (p.x / pw).clamp(0.0, 1.0);
-                        s.grid_hover = Some((idx, x0 + (x1 - x0) * frac));
+                        s.grid_hover = Some((idx, x0 + (x1 - x0) * frac, p.y));
                     })
                     .on_hover_change(move |s: &mut State, on, _| {
-                        if !on && s.grid_hover.is_some_and(|(hi, _)| hi == idx) {
+                        if !on && s.grid_hover.is_some_and(|(hi, _, _)| hi == idx) {
                             s.grid_hover = None;
                         }
                     })
@@ -1113,6 +1113,8 @@ fn lines(
     let x = plot.x;
     let y = plot.y;
     if let Some([mx, my]) = s.hover {
+        // Only activate hover crosshair & tooltip when cursor is close to a plotted line (~7-9x line width)
+        const HOVER_DIST_PX: f32 = 14.0;
         let mut hover = plot
             .hover
             .iter()
@@ -1124,110 +1126,112 @@ fn lines(
             })
             .collect::<Vec<_>>();
         hover.sort_by(|a, b| a.7.total_cmp(&b.7));
-        // Cache the hovered curve highlight so sliding the mouse along the same curve
-        // reuses the cached GPU canvas with zero per-pixel Shape rebuilds.
-        if let Some(&(hi_idx, _, _, hcol, hseries, _, _, _, _)) = hover.first() {
-            if hseries.len() > 1 {
-                let hi_el = cache
-                    .curve_hi
-                    .get((key, hi_idx), || {
-                        let mut hi_shape = Shape::new();
-                        let hi_ink = c(hcol).alpha(1.0);
-                        let halo = c(WHITE).alpha(0.30);
-                        let raw_hpath: Vec<[f32; 2]> = hseries
-                            .iter()
-                            .map(|p| [x.frac(p[0]) * width, (1. - y.frac(p[3])) * h])
-                            .collect();
-                        let hpath = downsample_pts(&raw_hpath, 140);
-                        for pair in hpath.windows(2) {
-                            hi_shape = hi_shape
-                                .segment(pair[0], pair[1], 4.0, rune::LineCap::Round, halo)
-                                .segment(pair[0], pair[1], 2.2, rune::LineCap::Round, hi_ink);
-                        }
-                        el().size(width, h)
-                            .clip_rounded(0.)
-                            .child(canvas(hi_shape.view_box(width, h)).cache().size(width, h))
-                    })
-                    .clone();
-                panel = panel.child(hi_el.absolute(L, top));
-            }
-        }
-        // Clamp tooltip row count so it never overflows behind Overview's lower panels.
-        let max_rows = (((h - 58.) / 22.).floor() as usize).clamp(2, 10);
-        let rows_n = hover.len().min(max_rows);
-        let tip_w = 296.;
-        let tip_h = 54. + 22. * rows_n as f32;
-        let mut tip = rect(tip_w, tip_h, PANEL, 0.)
-            .border(1., c(EDGE))
-            .child(
-                mono(&s.metric, 12., WHITE)
-                    .w(tip_w - 20.)
-                    .truncate_fade()
-                    .absolute(10., 8.),
-            )
-            .child(
-                mono(format!("{}  {}", s.x, num(x.at(mx / width))), 11.5, MUTED)
-                    .absolute(10., 26.),
-            );
-        panel = panel.child(rect(1., h, MUTED, 0.).absolute(L + mx, top));
-        for (i, (_, name, _target, col, _series, pt, is_iqr, _, py)) in
-            hover.iter().take(rows_n).enumerate()
-        {
-            let closest = i == 0;
-            let row_y = 48. + i as f32 * 22.;
-            let band_txt = if (pt[2] - pt[1]).abs() > 1e-6 {
-                if *is_iqr {
-                    format!("IQR {}–{}", num(pt[1]), num(pt[2]))
-                } else {
-                    format!("[{}..{}]", num(pt[1]), num(pt[2]))
+        if hover.first().is_some_and(|h| h.7 <= HOVER_DIST_PX) {
+            // Cache the hovered curve highlight so sliding the mouse along the same curve
+            // reuses the cached GPU canvas with zero per-pixel Shape rebuilds.
+            if let Some(&(hi_idx, _, _, hcol, hseries, _, _, _, _)) = hover.first() {
+                if hseries.len() > 1 {
+                    let hi_el = cache
+                        .curve_hi
+                        .get((key, hi_idx), || {
+                            let mut hi_shape = Shape::new();
+                            let hi_ink = c(hcol).alpha(1.0);
+                            let halo = c(WHITE).alpha(0.30);
+                            let raw_hpath: Vec<[f32; 2]> = hseries
+                                .iter()
+                                .map(|p| [x.frac(p[0]) * width, (1. - y.frac(p[3])) * h])
+                                .collect();
+                            let hpath = downsample_pts(&raw_hpath, 140);
+                            for pair in hpath.windows(2) {
+                                hi_shape = hi_shape
+                                    .segment(pair[0], pair[1], 4.0, rune::LineCap::Round, halo)
+                                    .segment(pair[0], pair[1], 2.2, rune::LineCap::Round, hi_ink);
+                            }
+                            el().size(width, h)
+                                .clip_rounded(0.)
+                                .child(canvas(hi_shape.view_box(width, h)).cache().size(width, h))
+                        })
+                        .clone();
+                    panel = panel.child(hi_el.absolute(L, top));
                 }
-            } else {
-                String::new()
-            };
-            if closest {
-                tip = tip.child(rect(tip_w - 2., 20., RAISED, 0.).absolute(1., row_y - 3.));
             }
-            tip = tip
-                .child(mono(short(name, 17), 12., *col).absolute(10., row_y))
+            // Clamp tooltip row count so it never overflows behind Overview's lower panels.
+            let max_rows = (((h - 58.) / 22.).floor() as usize).clamp(2, 10);
+            let rows_n = hover.len().min(max_rows);
+            let tip_w = 296.;
+            let tip_h = 54. + 22. * rows_n as f32;
+            let mut tip = rect(tip_w, tip_h, PANEL, 0.)
+                .border(1., c(EDGE))
                 .child(
-                    right(
-                        num(pt[3]),
-                        12.,
-                        if closest { WHITE } else { 0xc3cedf },
-                        60.,
-                    )
-                    .absolute(134., row_y),
+                    mono(&s.metric, 12., WHITE)
+                        .w(tip_w - 20.)
+                        .truncate_fade()
+                        .absolute(10., 8.),
+                )
+                .child(
+                    mono(format!("{}  {}", s.x, num(x.at(mx / width))), 11.5, MUTED)
+                        .absolute(10., 26.),
                 );
-            if !band_txt.is_empty() {
-                tip = tip.child(
-                    right(band_txt, 10.5, MUTED, 90.).absolute(tip_w - 98., row_y + 1.),
-                );
-            }
-            if *py >= -4. && *py <= h + 4. {
-                if closest {
-                    panel = panel
-                        .child(
-                            el().size(15., 15.)
-                                .radius(8.)
-                                .border(1.5, c(*col))
-                                .absolute(L + mx - 7.5, top + py - 7.5),
-                        )
-                        .child(rect(7., 7., *col, 4.).absolute(L + mx - 3.5, top + py - 3.5));
+            panel = panel.child(rect(1., h, MUTED, 0.).absolute(L + mx, top));
+            for (i, (_, name, _target, col, _series, pt, is_iqr, _, py)) in
+                hover.iter().take(rows_n).enumerate()
+            {
+                let closest = i == 0;
+                let row_y = 48. + i as f32 * 22.;
+                let band_txt = if (pt[2] - pt[1]).abs() > 1e-6 {
+                    if *is_iqr {
+                        format!("IQR {}–{}", num(pt[1]), num(pt[2]))
+                    } else {
+                        format!("[{}..{}]", num(pt[1]), num(pt[2]))
+                    }
                 } else {
-                    panel = panel.child(
-                        el().size(7., 7.)
-                            .radius(4.)
-                            .fill(c(*col).alpha(0.65))
-                            .absolute(L + mx - 3.5, top + py - 3.5),
+                    String::new()
+                };
+                if closest {
+                    tip = tip.child(rect(tip_w - 2., 20., RAISED, 0.).absolute(1., row_y - 3.));
+                }
+                tip = tip
+                    .child(mono(short(name, 17), 12., *col).absolute(10., row_y))
+                    .child(
+                        right(
+                            num(pt[3]),
+                            12.,
+                            if closest { WHITE } else { 0xc3cedf },
+                            60.,
+                        )
+                        .absolute(134., row_y),
+                    );
+                if !band_txt.is_empty() {
+                    tip = tip.child(
+                        right(band_txt, 10.5, MUTED, 90.).absolute(tip_w - 98., row_y + 1.),
                     );
                 }
+                if *py >= -4. && *py <= h + 4. {
+                    if closest {
+                        panel = panel
+                            .child(
+                                el().size(15., 15.)
+                                    .radius(8.)
+                                    .border(1.5, c(*col))
+                                    .absolute(L + mx - 7.5, top + py - 7.5),
+                            )
+                            .child(rect(7., 7., *col, 4.).absolute(L + mx - 3.5, top + py - 3.5));
+                    } else {
+                        panel = panel.child(
+                            el().size(7., 7.)
+                                .radius(4.)
+                                .fill(c(*col).alpha(0.65))
+                                .absolute(L + mx - 3.5, top + py - 3.5),
+                        );
+                    }
+                }
             }
+            let tip_y = top + my.min((h - tip_h).max(0.)).max(0.);
+            panel = panel.child(tip.absolute(
+                L + mx + if mx > width - tip_w - 24. { -(tip_w + 14.) } else { 14. },
+                tip_y,
+            ));
         }
-        let tip_y = top + my.min((h - tip_h).max(0.)).max(0.);
-        panel = panel.child(tip.absolute(
-            L + mx + if mx > width - tip_w - 24. { -(tip_w + 14.) } else { 14. },
-            tip_y,
-        ));
     }
     panel = panel.child(
         el().key("plot")
@@ -1301,6 +1305,7 @@ fn lines(
                                     Some((tgt.clone(), (d.start_y - py).abs()))
                                 })
                                 .min_by(|a, b| a.1.total_cmp(&b.1))
+                                .filter(|(_, dist)| *dist <= 24.0)
                                 .map(|(t, _)| t)
                         });
                         if let Some(tgt) = target {
@@ -2011,15 +2016,21 @@ mod tests {
         s.index = cache::RunIndex::build(&s);
         let mut rt = rune::Runtime::new(s, app_view, (1000., 500.), rune::Env::new(true, 1.));
         rt.frame(0.);
-        // Click near lower curve (plot area starts at L=62, TOP=72; lower curve is near bottom of plot).
-        let (x, y) = (500., 360.);
+        // Clicking far away from any line (empty center) does not switch focus.
+        rt.pointer_move(500., 240.);
+        rt.pointer_down(500., 240.);
+        rt.pointer_up(500., 240.);
+        rt.frame(0.05);
+        assert_eq!(rt.state.data.focus, "aaa");
+        // Click near lower curve (plot area starts at L=62, TOP=72; lower curve y=10 is at ~397).
+        let (x, y) = (500., 396.);
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.1);
         assert_eq!(rt.state.data.focus, "bbb");
-        // Now click near upper curve.
-        let y_hi = 100.;
+        // Now click near upper curve (y=100 is at ~96).
+        let y_hi = 96.;
         rt.pointer_move(x, y_hi);
         rt.pointer_down(x, y_hi);
         rt.pointer_up(x, y_hi);

@@ -171,12 +171,21 @@ fn render_node(
                 .iter()
                 .filter(|c| matches!(c["type"].as_str(), Some("kpi_strip" | "metric_group")))
                 .count();
+            let sel_n = wall::selected_wall_runs(s).len();
             let eff_fixed = |c: &Value| -> Option<f32> {
                 let t = c["type"].as_str().unwrap_or("");
                 if let Some(fh) = c["height"].as_f64() {
                     let v = fh as f32;
-                    if matches!(t, "kpi_strip" | "metric_group") && kpi_count >= 2 {
-                        Some(v.min(35.0))
+                    if matches!(t, "kpi_strip" | "metric_group") {
+                        if sel_n >= 3 {
+                            Some(if kpi_count >= 2 { 48.0 } else { 54.0 })
+                        } else if sel_n == 2 {
+                            Some(if kpi_count >= 2 { 44.0 } else { 50.0 })
+                        } else if kpi_count >= 2 {
+                            Some(v.min(35.0))
+                        } else {
+                            Some(v)
+                        }
                     } else if t == "note" {
                         Some(v.min(26.0))
                     } else {
@@ -302,8 +311,10 @@ fn metric_group(s: &State, node: &Value, w: f32, h: f32) -> El {
         .child(el().size(w, 1.).fill(c(hairline)).absolute(0., 0.))
         .child(el().size(w, 1.).fill(c(hairline)).absolute(0., h - 1.));
     let col_w = w / cols as f32;
-    let focused_run = s.data.runs.iter().find(|r| id(r) == s.data.focus);
+    let sel_runs = wall::selected_wall_runs(s);
+    let multi = sel_runs.len() >= 2;
     let compact = h <= 36.5;
+
     for (idx, item) in items.iter().enumerate() {
         let key = item["key"].as_str().or_else(|| item.as_str()).unwrap_or("");
         if key.is_empty() {
@@ -314,25 +325,33 @@ fn metric_group(s: &State, node: &Value, w: f32, h: f32) -> El {
             .unwrap_or_else(|| key.rsplit('/').next().unwrap_or(key));
         let unit = item["unit"].as_str().unwrap_or("");
         let x = idx as f32 * col_w;
-        let line = s
-            .data
-            .series
-            .get(key)
-            .and_then(|m| m.get(&s.data.focus))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let val_opt = focused_run
-            .and_then(|run| s.value(run, key))
-            .or_else(|| line.last().map(|p| p[3]));
-        let val_str = val_opt
-            .map(|v| format!("{}{unit}", num(v)))
-            .unwrap_or_else(|| "—".into());
         let active = s.metric == key;
-        let alert = s
-            .index
-            .metric_alerts
-            .get(&(s.data.focus.clone(), key.to_owned()));
-        let (cell_bg, hover_bg, val_col, top_bar) = if let Some(al) = alert {
+        let cw = col_w.max(44.);
+        let k_owned = key.to_owned();
+
+        // Collect per-run value + color + alert across all selected runs
+        let mut entries: Vec<(&Value, u32, Option<f32>, Option<&cache::AlertItem>)> = Vec::new();
+        for &ri in &sel_runs {
+            let run = &s.data.runs[ri];
+            let rh = id(run);
+            let line = s
+                .data
+                .series
+                .get(key)
+                .and_then(|m| m.get(rh))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let val_opt = s.value(run, key).or_else(|| line.last().map(|p| p[3]));
+            let al = s.index.metric_alerts.get(&(rh.to_owned(), key.to_owned()));
+            entries.push((run, s.color(run), val_opt, al));
+        }
+
+        let top_alert = entries
+            .iter()
+            .filter_map(|(_, _, _, al)| *al)
+            .max_by_key(|al| if al.severity == "error" { 2u8 } else { 1u8 });
+
+        let (cell_bg, hover_bg, accent_col, top_bar) = if let Some(al) = top_alert {
             if al.severity == "error" {
                 (0x231316, 0x2E181C, ROSE, Some(ROSE))
             } else {
@@ -343,43 +362,126 @@ fn metric_group(s: &State, node: &Value, w: f32, h: f32) -> El {
         } else {
             (strip_bg, 0x101822, WHITE, None)
         };
-        let tip = if let Some(al) = alert {
-            format!("{key}: {val_str}  ·  ALERT: {} ({})  — click to plot", al.title, al.detail)
+
+        let tip = if !multi {
+            let val_str = entries
+                .first()
+                .and_then(|(_, _, v, _)| *v)
+                .map(|v| format!("{}{unit}", num(v)))
+                .unwrap_or_else(|| "—".into());
+            if let Some(al) = top_alert {
+                format!("{key}: {val_str}  ·  ALERT: {} ({})  — click to plot", al.title, al.detail)
+            } else {
+                format!("{key}: {val_str} (click to plot)")
+            }
         } else {
-            format!("{key}: {val_str} (click to plot)")
+            let parts: Vec<String> = entries
+                .iter()
+                .map(|(r, _, v, al)| {
+                    let vs = v.map(|n| format!("{}{unit}", num(n))).unwrap_or_else(|| "—".into());
+                    let rn = sweeps::run_display(r);
+                    if let Some(a) = al {
+                        format!("{rn}: {vs} [⚠ {}]", a.title)
+                    } else {
+                        format!("{rn}: {vs}")
+                    }
+                })
+                .collect();
+            format!("{key}  ·  {}  (click to plot)", parts.join("  |  "))
         };
-        let k_owned = key.to_owned();
-        let cw = col_w.max(44.);
-        let lbl_w = if alert.is_some() { cw - 30. } else { cw - 16. };
+
+        let lbl_w = if top_alert.is_some() { cw - 28. } else { cw - 14. };
         let mut cell = el()
             .size(cw, (h - 2.).max(24.))
             .fill(c(cell_bg))
             .hover_fill(c(hover_bg))
             .help(tip)
             .child(
-                mono(lbl, if compact { 9.5 } else { 10. }, if alert.is_some() { val_col } else { MUTED })
-                    .w(lbl_w.max(20.))
-                    .truncate_fade()
-                    .absolute(10., if compact { 3. } else { 5. }),
-            )
-            .child(
-                mono(val_str, if compact { 12.5 } else { 13.5 }, val_col)
-                    .w((cw - 18.).max(24.))
-                    .truncate_fade()
-                    .absolute(10., if compact { 15. } else { 19. }),
+                mono(
+                    lbl,
+                    if compact || multi { 9.5 } else { 10. },
+                    if top_alert.is_some() { accent_col } else { MUTED },
+                )
+                .w(lbl_w.max(20.))
+                .truncate_fade()
+                .absolute(8., if compact || multi { 2. } else { 5. }),
             )
             .on_press(move |s: &mut State| {
                 s.pick_metric(k_owned.clone());
                 s.refresh();
             });
+
+        if !multi {
+            let val_str = entries
+                .first()
+                .and_then(|(_, _, v, _)| *v)
+                .map(|v| format!("{}{unit}", num(v)))
+                .unwrap_or_else(|| "—".into());
+            cell = cell.child(
+                mono(val_str, if compact { 12.5 } else { 13.5 }, accent_col)
+                    .w((cw - 16.).max(24.))
+                    .truncate_fade()
+                    .absolute(8., if compact { 15. } else { 19. }),
+            );
+        } else if entries.len() == 2 {
+            for (ei, (run, col, val_opt, al)) in entries.iter().enumerate() {
+                let ry = 14. + ei as f32 * 13.5;
+                let vs = val_opt
+                    .map(|v| format!("{}{unit}", num(v)))
+                    .unwrap_or_else(|| "—".into());
+                let vcol = if let Some(a) = al {
+                    if a.severity == "error" { ROSE } else { GOLD }
+                } else if id(run) == s.data.focus {
+                    WHITE
+                } else {
+                    0xC7D4E3
+                };
+                cell = cell
+                    .child(rect(5., 5., *col, 2.5).absolute(8., ry + 4.))
+                    .child(
+                        mono(vs, 11., vcol)
+                            .w((cw - 22.).max(20.))
+                            .truncate_fade()
+                            .absolute(16., ry),
+                    );
+            }
+        } else {
+            // 3+ selected runs: compact 2x2 grid matching Hero curve colors
+            let half_w = ((cw - 12.) * 0.5).max(24.);
+            for (ei, (run, col, val_opt, al)) in entries.iter().take(4).enumerate() {
+                let c_i = ei % 2;
+                let r_i = ei / 2;
+                let rx = 7. + c_i as f32 * half_w;
+                let ry = 15. + r_i as f32 * 14.5;
+                let vs = val_opt
+                    .map(|v| format!("{}{unit}", num(v)))
+                    .unwrap_or_else(|| "—".into());
+                let vcol = if let Some(a) = al {
+                    if a.severity == "error" { ROSE } else { GOLD }
+                } else if id(run) == s.data.focus {
+                    WHITE
+                } else {
+                    0xC7D4E3
+                };
+                cell = cell
+                    .child(rect(4.5, 4.5, *col, 2.25).absolute(rx, ry + 4.))
+                    .child(
+                        mono(vs, 10.5, vcol)
+                            .w((half_w - 9.).max(16.))
+                            .truncate_fade()
+                            .absolute(rx + 7., ry),
+                    );
+            }
+        }
+
         if let Some(bar_col) = top_bar {
             cell = cell.child(el().size(cw, 2.).fill(c(bar_col)).absolute(0., 0.));
         }
-        if let Some(al) = alert {
-            let icon_sz = if compact { 10.5 } else { 11.5 };
+        if let Some(al) = top_alert {
+            let icon_sz = if compact || multi { 10. } else { 11.5 };
             cell = cell.child(
                 alert_icon(&al.severity, icon_sz)
-                    .absolute(cw - icon_sz - 8., if compact { 4. } else { 6. }),
+                    .absolute(cw - icon_sz - 6., if compact || multi { 3. } else { 6. }),
             );
         }
         if idx > 0 {

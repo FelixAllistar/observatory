@@ -648,10 +648,22 @@ impl Hub {
             .filter(|r| r["latest_score"].is_null() && metrics(r).any(|k| k == score_key))
             .map(id)
             .collect::<BTreeSet<_>>();
-        // Fetch full metric wall for focused run on Inspect/Curves, and for active runs on Home/Overview
+        // Fetch full metric wall for focused + selected runs (up to 8) on Inspect/Curves,
+        // and for active runs on Home/Overview so multi-run KPIs, Metrics Wall, and IR alerts stay live.
         let mut wall_runs: Vec<String> = Vec::new();
-        if (tab == 1 || tab == 2) && !data.focus.is_empty() {
-            wall_runs.push(data.focus.clone());
+        if tab == 1 || tab == 2 {
+            if !data.focus.is_empty() {
+                wall_runs.push(data.focus.clone());
+            }
+            for r in &selected {
+                let h = id(r);
+                if wall_runs.len() >= 8 {
+                    break;
+                }
+                if !wall_runs.iter().any(|x| x == h) {
+                    wall_runs.push(h.to_owned());
+                }
+            }
         } else if tab == 0 || scope.is_none() {
             for r in &visible_env {
                 if r["status"] == "running" && wall_runs.len() < 8 {
@@ -663,6 +675,38 @@ impl Hub {
             }
         }
         let mut wall_map: Vec<(String, BTreeMap<String, Vec<Sample>>)> = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        if wall_runs.len() > 1 {
+            std::thread::scope(|sc| {
+                let handles: Vec<_> = wall_runs
+                    .iter()
+                    .map(|wh| {
+                        let wpath = format!("/api/run_series?run={}&x={x}&buckets=48", encode(wh));
+                        let wh_c = wh.clone();
+                        sc.spawn(move || {
+                            let bytes = blocking(self.get(&wpath)).ok()?;
+                            let cols = decode_run_series(&bytes).ok()?;
+                            Some((wh_c, cols))
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    if let Ok(Some(pair)) = h.join() {
+                        wall_map.push(pair);
+                    }
+                }
+            });
+        } else {
+            for wh in &wall_runs {
+                let wpath = format!("/api/run_series?run={}&x={x}&buckets=48", encode(wh));
+                if let Ok(bytes) = self.get(&wpath).await {
+                    if let Ok(cols) = decode_run_series(&bytes) {
+                        wall_map.push((wh.clone(), cols));
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
         for wh in &wall_runs {
             let wpath = format!("/api/run_series?run={}&x={x}&buckets=48", encode(wh));
             if let Ok(bytes) = self.get(&wpath).await {

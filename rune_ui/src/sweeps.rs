@@ -188,6 +188,7 @@ pub struct SweepSummary {
     pub max_runs: Option<u64>,
     pub gpus: Option<u64>,
     pub runs: Vec<usize>,
+    pub best_run_idx: Option<usize>,
     pub done_count: usize,
     pub active_count: usize,
     pub best_score: Option<f32>,
@@ -240,18 +241,32 @@ impl SweepSummary {
         } else {
             targets.last().copied()
         };
+        let best_run_idx = idxs
+            .iter()
+            .copied()
+            .max_by(|&a, &b| {
+                let ra = &s.data.runs[a];
+                let rb = &s.data.runs[b];
+                let sa = s.value(ra, "score").unwrap_or(f32::NEG_INFINITY);
+                let sb = s.value(rb, "score").unwrap_or(f32::NEG_INFINITY);
+                sa.total_cmp(&sb).then_with(|| {
+                    ra["latest_steps"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .cmp(&rb["latest_steps"].as_u64().unwrap_or(0))
+                })
+            });
+        // Always keep sidebar trial list in numerical trial order (0, 1, 2, 3, 4, 5...)
         idxs.sort_by(|&a, &b| {
             let ra = &s.data.runs[a];
             let rb = &s.data.runs[b];
-            let sa = s.value(ra, "score").unwrap_or(f32::NEG_INFINITY);
-            let sb = s.value(rb, "score").unwrap_or(f32::NEG_INFINITY);
-            sb.total_cmp(&sa)
-                .then_with(|| {
-                    rb["latest_steps"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .cmp(&ra["latest_steps"].as_u64().unwrap_or(0))
-                })
+            let ta = sweep_trial_num(field(ra, "run_id"))
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(u32::MAX);
+            let tb = sweep_trial_num(field(rb, "run_id"))
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(u32::MAX);
+            ta.cmp(&tb).then_with(|| field(ra, "run_id").cmp(field(rb, "run_id")))
         });
         Self {
             label: display_sweep(&key),
@@ -264,6 +279,7 @@ impl SweepSummary {
             max_runs,
             gpus,
             runs: idxs,
+            best_run_idx,
             done_count,
             active_count,
             best_score,
@@ -466,7 +482,7 @@ pub fn leaderboard(s: &State, sweep_key: &str, layer: &mut Vec<El>, w: f32, h: f
     let tbl_h = (h - tbl_y).max(120.);
     let run_refs: Vec<&Value> = ranked.iter().map(|&i| &s.data.runs[i]).collect();
     let hp_keys = diff_cfg_keys(&run_refs);
-    let fixed_cols_w = 48. + 74. + 82. + 74. + 84. + 74. + 72. + 36.;
+    let fixed_cols_w = 84. + 82. + 74. + 84. + 74. + 72. + 36.;
     let max_hps = ((w - fixed_cols_w).max(0.) / 96.).floor() as usize;
     let shown_hps = &hp_keys[..hp_keys.len().min(max_hps.min(5))];
     let hp_w = if shown_hps.is_empty() {
@@ -497,23 +513,28 @@ pub fn leaderboard(s: &State, sweep_key: &str, layer: &mut Vec<El>, w: f32, h: f
             .truncate_fade()
             .absolute(114., 13.),
         );
-    for (i, (t, key)) in [("Score", "score"), ("Target", "target"), ("Steps", "steps")]
-        .into_iter()
-        .enumerate()
+    for (i, (t, key, def_asc)) in [
+        ("Trial", "trial", true),
+        ("Score", "score", false),
+        ("Target", "target", false),
+        ("Steps", "steps", false),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let active = s.sweep_sort_col == key;
         let k_s = key.to_owned();
         tbl = tbl.child(
-            link(t, 58., active)
+            link(t, 56., active)
                 .on_press(move |s: &mut State| {
                     if s.sweep_sort_col == k_s {
                         s.sweep_sort_asc = !s.sweep_sort_asc;
                     } else {
                         s.sweep_sort_col = k_s.clone();
-                        s.sweep_sort_asc = false;
+                        s.sweep_sort_asc = def_asc;
                     }
                 })
-                .absolute(w - 196. + i as f32 * 60., 5.),
+                .absolute(w - 248. + i as f32 * 58., 5.),
         );
     }
 
@@ -522,8 +543,7 @@ pub fn leaderboard(s: &State, sweep_key: &str, layer: &mut Vec<El>, w: f32, h: f
     let mut hdr = rect(w, 26., BG, 0.).child(rule(w, 1.).absolute(0., 25.));
     let mut cx = 18.;
     let cols: &[(&str, &str, f32)] = &[
-        ("#", "", 38.),
-        ("TRIAL", "trial", 74.),
+        ("TRIAL", "trial", 84.),
         ("STATUS", "status", 82.),
         ("SCORE", "score", 74.),
         (
@@ -613,7 +633,7 @@ pub fn leaderboard(s: &State, sweep_key: &str, layer: &mut Vec<El>, w: f32, h: f
     let row_h = 34.;
     let mut rows = scroll("sweep-board", w, body_h);
     let best_sc = sw.best_score;
-    for (rank, &idx) in ranked.iter().enumerate() {
+    for &idx in &ranked {
         let r = &s.data.runs[idx];
         let hash = id(r).to_owned();
         let running = r["status"] == "running";
@@ -621,35 +641,21 @@ pub fn leaderboard(s: &State, sweep_key: &str, layer: &mut Vec<El>, w: f32, h: f
         let target_v = final_score(r);
         let steps_v = r["latest_steps"].as_u64().unwrap_or(0) as f32;
         let uptime_v = s.value(r, "uptime").unwrap_or(0.);
-        let is_best = rank == 0 && score_v.is_some();
-        let mut row = rect(w, row_h, if rank == 0 { 0x111722 } else { BG }, 0.)
+        let is_best = score_v.is_some()
+            && best_sc.is_some_and(|b| (score_v.unwrap() - b).abs() < 1e-4);
+        let mut row = rect(w, row_h, if is_best { 0x111722 } else { BG }, 0.)
             .hover_fill(c(RAISED))
             .child(rule(w, 1.).absolute(0., row_h - 1.));
         let mut rx = 18.;
-        row = row.child(
-            mono(
-                format!("#{}", rank + 1),
-                12.,
-                if rank == 0 {
-                    GOLD
-                } else if rank < 3 {
-                    ICE
-                } else {
-                    MUTED
-                },
-            )
-            .absolute(rx, 9.),
-        );
-        rx += 38.;
         let t_lbl = trial_label(r);
         row = row.child(
-            mono(t_lbl, 12.5, if is_best { WHITE } else { 0xd0d9e6 })
-                .w(68.)
+            mono(t_lbl, 12.5, if is_best { GOLD } else { 0xd0d9e6 })
+                .w(78.)
                 .truncate_fade()
                 .help(format!("{} — click to inspect run", field(r, "run_id")))
                 .absolute(rx, 9.),
         );
-        rx += 74.;
+        rx += 84.;
         if running {
             row = row
                 .child(live_spinner(10.).absolute(rx, 12.))
@@ -690,11 +696,6 @@ pub fn leaderboard(s: &State, sweep_key: &str, layer: &mut Vec<El>, w: f32, h: f
                     .absolute(rx, 9.),
             );
             rx += hp_w;
-        }
-        if let (Some(sc), Some(best)) = (score_v, best_sc) {
-            if rank == 0 {
-                let _ = (sc, best);
-            }
         }
         rows = rows.child(row.key(format!("sw-row-{hash}")).on_press(move |s: &mut State| {
             s.select_single_run(&hash, true);

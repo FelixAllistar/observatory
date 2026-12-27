@@ -300,12 +300,7 @@ pub fn sidebar(layer: &mut Vec<El>, s: &State, height: f32) -> El {
                 let running = r["status"] == "running";
                 let box_name = field(r, "box");
                 let (title_txt, sub_txt) = if is_trial {
-                    let rank_txt = sweeps::sweep_id(r)
-                        .and_then(|sk| s.index.sweep_map.get(&sk))
-                        .and_then(|sw| sw.runs.iter().position(|&x| x == *ri))
-                        .map(|idx| format!("#{} ", idx + 1))
-                        .unwrap_or_default();
-                    let t = format!("{rank_txt}{}", sweeps::trial_label(r));
+                    let t = sweeps::trial_label(r);
                     let st = if running {
                         "live".into()
                     } else if let Some(tg) = final_score(r) {

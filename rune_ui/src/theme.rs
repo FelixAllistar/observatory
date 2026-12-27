@@ -144,11 +144,13 @@ pub enum Menu {
 }
 
 pub fn pick(s: &State, layer: &mut Vec<El>, slot: Menu, w: f32, options: Vec<String>) -> El {
+    if matches!(slot, Menu::Metric | Menu::Scatter(_)) {
+        return searchable_pick(s, layer, slot, w, options);
+    }
     let selected = match slot {
         Menu::Filter(i) => &s.selection.filters[i],
-        Menu::Metric => &s.metric,
         Menu::XAxis => &s.x,
-        Menu::Scatter(i) => &s.axes[i],
+        Menu::Metric | Menu::Scatter(_) => unreachable!(),
         Menu::Checkpoint => unreachable!("checkpoint uses its numeric ID"),
     };
     let items = options.into_iter().map(|key| {
@@ -156,7 +158,6 @@ pub fn pick(s: &State, layer: &mut Vec<El>, slot: Menu, w: f32, options: Vec<Str
             Menu::Filter(i) if key.is_empty() => {
                 ["All envs", "All boxes", "All states", "All sweeps"][i]
             }
-            Menu::Scatter(_) if key.starts_with("cfg.") => key.rsplit('.').next().unwrap(),
             _ => key.as_str(),
         };
         let item = rune_kit::SelectOption::new(&key, name);
@@ -168,7 +169,6 @@ pub fn pick(s: &State, layer: &mut Vec<El>, slot: Menu, w: f32, options: Vec<Str
     });
     let display = match slot {
         Menu::Filter(i) if selected.is_empty() => ["All envs", "All boxes", "Status", "Sweep"][i],
-        Menu::Scatter(_) if selected.starts_with("cfg.") => selected.rsplit('.').next().unwrap(),
         _ => selected.as_str(),
     };
     select(
@@ -180,6 +180,165 @@ pub fn pick(s: &State, layer: &mut Vec<El>, slot: Menu, w: f32, options: Vec<Str
             .current(Some(selected))
             .current_label(Some(display.to_owned())),
     )
+}
+
+fn searchable_pick(
+    s: &State,
+    layer: &mut Vec<El>,
+    slot: Menu,
+    w: f32,
+    mut options: Vec<String>,
+) -> El {
+    let selected = match slot {
+        Menu::Metric => s.metric.as_str(),
+        Menu::Scatter(i) => s.axes[i].as_str(),
+        _ => "",
+    };
+    // Always ensure `env/score` (if present) sits #1 at the top, followed by case-insensitive order
+    options.sort_by(|a, b| {
+        let rank = |k: &str| match (slot, k) {
+            (_, "env/score") => 0u8,
+            (Menu::Scatter(_), "uptime") => 1,
+            (Menu::Scatter(_), "steps") => 2,
+            (Menu::Scatter(_), "epoch") => 3,
+            (_, "score") => 4,
+            (Menu::Scatter(_), "env" | "sweep" | "fixed") => 5,
+            _ => 6,
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+            .then_with(|| a.cmp(b))
+    });
+    options.dedup();
+    let display_txt = if matches!(slot, Menu::Scatter(_)) && selected.starts_with("cfg.") {
+        selected.rsplit('.').next().unwrap_or(selected)
+    } else {
+        selected
+    };
+    let is_open = s.menu == Some(slot);
+    let trig = el()
+        .key(format!("pick-trig-{slot:?}"))
+        .size(w.max(64.), 26.)
+        .radius(4.)
+        .fill(c(if is_open { 0x162230 } else { 0x0E1620 }))
+        .border(1., c(if is_open { PRIMARY } else { 0x243140 }))
+        .hover_fill(c(RAISED))
+        .role("button")
+        .focusable(true)
+        .help(selected.to_owned())
+        .child(
+            mono(display_txt, 12., WHITE)
+                .w((w - 26.).max(32.))
+                .truncate_fade()
+                .absolute(8., 5.),
+        )
+        .child(mono(if is_open { "▴" } else { "▾" }, 10., MUTED).absolute(w - 16., 6.))
+        .on_press(move |s: &mut State| {
+            if s.menu == Some(slot) {
+                s.menu = None;
+            } else {
+                s.menu = Some(slot);
+                s.menu_search = TextEdit::new("");
+            }
+            s.ctx_menu = None;
+        });
+
+    let pop_w = 276.;
+    let q = s.menu_search.text.trim().to_ascii_lowercase();
+    let filtered: Vec<String> = options
+        .into_iter()
+        .filter(|k| q.is_empty() || k.to_ascii_lowercase().contains(&q))
+        .collect();
+    let row_h = 26.;
+    let list_h = ((filtered.len().max(1) as f32) * row_h).clamp(32., 286.);
+    let search_h = 36.;
+    let total_h = search_h + list_h + 6.;
+
+    let mut content = el()
+        .size(pop_w, total_h)
+        .radius(6.)
+        .fill(c(PANEL))
+        .border(1., c(0x2F3D4D))
+        .child(
+            text_input(&s.menu_search, TextStyle::new(12., 400.))
+                .key(format!("menu-search-{slot:?}"))
+                .size(pop_w - 16., 24.)
+                .padding(5.)
+                .radius(4.)
+                .fill(c(SURFACE_LOWEST))
+                .border(1., c(EDGE))
+                .color(c(WHITE))
+                .placeholder(
+                    if matches!(slot, Menu::Metric) {
+                        "Search metrics…"
+                    } else {
+                        "Search axes…"
+                    },
+                    c(MUTED),
+                )
+                .on_edit(|s: &mut State| &mut s.menu_search)
+                .absolute(8., 6.),
+        )
+        .child(el().size(pop_w, 1.).fill(c(0x1C2733)).absolute(0., search_h));
+
+    if !q.is_empty() {
+        content = content.child(
+            el().size(20., 20.)
+                .radius(3.)
+                .center()
+                .hover_fill(c(RAISED))
+                .child(mono("×", 12., MUTED))
+                .on_press(|s: &mut State| s.menu_search = TextEdit::new(""))
+                .absolute(pop_w - 30., 8.),
+        );
+    }
+
+    if filtered.is_empty() {
+        content = content.child(
+            label("No matching metrics", 12., MUTED).absolute(12., search_h + 10.),
+        );
+    } else {
+        let mut sc = scroll(&format!("menu-list-{slot:?}"), pop_w - 2., list_h);
+        for (i, key) in filtered.into_iter().enumerate() {
+            let active = key == selected;
+            let disp = if matches!(slot, Menu::Scatter(_)) && key.starts_with("cfg.") {
+                key.rsplit('.').next().unwrap_or(&key).to_owned()
+            } else {
+                key.clone()
+            };
+            let val = key.clone();
+            let mut row = el()
+                .key(format!("mopt-{i}-{key}"))
+                .size(pop_w - 2., row_h)
+                .fill(c(if active { 0x13202E } else { PANEL }))
+                .hover_fill(c(RAISED))
+                .child(
+                    mono(disp, 11.5, if active { PRIMARY } else { WHITE })
+                        .w(pop_w - 24.)
+                        .truncate_fade()
+                        .absolute(12., 5.),
+                )
+                .on_press(move |s: &mut State| s.choose(slot, val.clone()));
+            if active {
+                row = row.child(el().size(2., row_h - 6.).fill(c(PRIMARY)).absolute(0., 3.));
+            }
+            sc = sc.child(row);
+        }
+        content = content.child(sc.absolute(1., search_h + 2.));
+    }
+
+    rune_kit::Popover::new(format!("pop-{slot:?}"))
+        .trigger(trig)
+        .open(is_open)
+        .padding(0.0)
+        .width(pop_w)
+        .on_close(|s: &mut State| {
+            s.menu = None;
+            s.menu_search = TextEdit::new("");
+        })
+        .child(content)
+        .build(kit(), layer)
 }
 
 pub fn select(s: &State, layer: &mut Vec<El>, slot: Menu, w: f32, control: Select) -> El {

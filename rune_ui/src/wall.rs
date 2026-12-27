@@ -151,16 +151,103 @@ fn spark(line: &[Sample], w: f32, color: u32) -> El {
     .cache()
     .size(w, 27.)
 }
-fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool) -> El {
+pub fn selected_wall_runs(s: &State) -> Vec<usize> {
+    let f_env = focused_env(s);
+    let mut out: Vec<usize> = Vec::new();
+    if let Some(fi) = s.data.runs.iter().position(|r| id(r) == s.data.focus) {
+        if s.index.selected.contains(&fi) || s.index.selected.is_empty() {
+            out.push(fi);
+        }
+    }
+    for &ri in &s.index.selected {
+        if out.len() >= 8 {
+            break;
+        }
+        if out.contains(&ri) {
+            continue;
+        }
+        if s.same_env && !f_env.is_empty() && field(&s.data.runs[ri], "env") != f_env {
+            continue;
+        }
+        out.push(ri);
+    }
+    if out.is_empty() {
+        if let Some(fi) = s.data.runs.iter().position(|r| id(r) == s.data.focus) {
+            out.push(fi);
+        }
+    }
+    out
+}
+
+fn spark_multi(lines: &[(u32, bool, Vec<Sample>)], w: f32, sh: f32) -> El {
+    let mut x_lo = f32::INFINITY;
+    let mut x_hi = f32::NEG_INFINITY;
+    let mut y_lo = f32::INFINITY;
+    let mut y_hi = f32::NEG_INFINITY;
+    for (_, _, line) in lines {
+        for p in line {
+            x_lo = x_lo.min(p[0]);
+            x_hi = x_hi.max(p[0]);
+            y_lo = y_lo.min(p[3]);
+            y_hi = y_hi.max(p[3]);
+        }
+    }
+    if !x_lo.is_finite() || !y_lo.is_finite() {
+        return el().size(w, sh);
+    }
+    let x_span = (x_hi - x_lo).max(1e-5);
+    let y_range = (y_hi - y_lo).max(y_hi.abs() * 0.12).max(1e-5);
+    let y_mid = (y_lo + y_hi) * 0.5;
+    let mut shape = Shape::new();
+    // Draw non-focused runs first, focused run on top
+    for pass in [false, true] {
+        for (col, is_focus, line) in lines {
+            if *is_focus != pass || line.len() < 2 {
+                continue;
+            }
+            let pts: Vec<[f32; 2]> = line
+                .iter()
+                .map(|p| {
+                    let px = w * (p[0] - x_lo) / x_span;
+                    let py = if y_hi == y_lo {
+                        sh * 0.5
+                    } else {
+                        (sh * 0.5 - (sh - 6.) * (p[3] - y_mid) / y_range).clamp(2., sh - 2.)
+                    };
+                    [px, py]
+                })
+                .collect();
+            let ink = c(*col);
+            if *is_focus {
+                let mut tris = Vec::with_capacity(6 * (pts.len() - 1));
+                for pair in pts.windows(2) {
+                    let a = pair[0];
+                    let b = pair[1];
+                    tris.extend([a, [a[0], sh], b, [a[0], sh], [b[0], sh], b]);
+                }
+                shape = shape.triangles(tris, [ink.alpha(0.11)]).stroke(pts, 1.7, ink);
+            } else {
+                shape = shape.stroke(pts, 1.25, ink.alpha(0.85));
+            }
+        }
+    }
+    canvas(shape.view_box(w, sh)).cache().size(w, sh)
+}
+
+fn tile(s: &State, key: &str, sel_runs: &[usize], w: f32, h: f32, drop_target: bool) -> El {
     let on = s.metric == key;
-    let alert = s
-        .index
-        .metric_alerts
-        .get(&(s.data.focus.clone(), key.to_owned()));
+    let multi = sel_runs.len() >= 2;
+    let top_alert = sel_runs
+        .iter()
+        .filter_map(|&ri| {
+            let rh = id(&s.data.runs[ri]);
+            s.index.metric_alerts.get(&(rh.to_owned(), key.to_owned()))
+        })
+        .max_by_key(|al| if al.severity == "error" { 2u8 } else { 1u8 });
     let hairline = 0x16202B;
     let (bg_col, hover_col, left_bar, name_col) = if drop_target {
         (0x132232, 0x182A3D, Some(PRIMARY), PRIMARY)
-    } else if let Some(al) = alert {
+    } else if let Some(al) = top_alert {
         if al.severity == "error" {
             (0x1E1115, 0x28161B, Some(ROSE), ROSE)
         } else {
@@ -186,7 +273,7 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
     if pinned {
         tile = tile.child(label("★", 10.5, GOLD).absolute(6., 9.));
     }
-    if let Some(al) = alert {
+    if let Some(al) = top_alert {
         tile = tile.child(alert_icon(&al.severity, 11.5).absolute(name_x, 10.));
         name_x += 15.;
     }
@@ -196,113 +283,226 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
             .truncate_fade()
             .absolute(name_x, 9.),
     );
-    if let Some(last) = line.last() {
-        let unit = if matches!(key, "perf/train" | "perf/rollout") {
-            "s"
-        } else {
-            ""
-        };
-        let mut smooth = line.to_vec();
-        let ema = s.ema;
-        for i in 1..smooth.len() {
-            smooth[i][3] += ema * (smooth[i - 1][3] - smooth[i][3]);
-        }
-        let mut min_v = f32::INFINITY;
-        let mut max_v = f32::NEG_INFINITY;
-        for p in line {
-            let lo = if p[1].is_finite() { p[1].min(p[3]) } else { p[3] };
-            let hi = if p[2].is_finite() { p[2].max(p[3]) } else { p[3] };
-            min_v = min_v.min(lo);
-            max_v = max_v.max(hi);
-        }
-        let sw = (w * 0.40).min(126.);
-        let mut spark_col = 0x7a8a9e;
-        if line.len() > 1 {
-            let d = last[3] - line[line.len() - 2][3];
-            let delta = if d.abs() >= 1. && d.abs() < 1000. {
-                format!("{d:+.1}")
+
+    let unit = if matches!(key, "perf/train" | "perf/rollout") {
+        "s"
+    } else {
+        ""
+    };
+    let series_map = s.data.series.get(key);
+
+    if !multi {
+        let focus_hash = sel_runs
+            .first()
+            .map(|&ri| id(&s.data.runs[ri]))
+            .unwrap_or(s.data.focus.as_str());
+        let line = series_map
+            .and_then(|m| m.get(focus_hash))
+            .map_or(&[][..], Vec::as_slice);
+        if let Some(last) = line.last() {
+            let mut smooth = line.to_vec();
+            let ema = s.ema;
+            for i in 1..smooth.len() {
+                smooth[i][3] += ema * (smooth[i - 1][3] - smooth[i][3]);
+            }
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            for p in line {
+                let lo = if p[1].is_finite() { p[1].min(p[3]) } else { p[3] };
+                let hi = if p[2].is_finite() { p[2].max(p[3]) } else { p[3] };
+                min_v = min_v.min(lo);
+                max_v = max_v.max(hi);
+            }
+            let sw = (w * 0.40).min(126.);
+            let mut spark_col = 0x7a8a9e;
+            if line.len() > 1 {
+                let d = last[3] - line[line.len() - 2][3];
+                let delta = if d.abs() >= 1. && d.abs() < 1000. {
+                    format!("{d:+.1}")
+                } else {
+                    format!("{}{}", if d > 0. { "+" } else { "" }, num(d))
+                };
+                let better = if matches!(prefix(key), "loss" | "perf" | "rnd") {
+                    d < 0.
+                } else {
+                    d > 0.
+                };
+                let worse = if matches!(prefix(key), "loss" | "perf" | "rnd") {
+                    d > 0.
+                } else {
+                    d < 0.
+                };
+                spark_col = if better {
+                    MINT
+                } else if worse {
+                    ROSE
+                } else {
+                    0x7a8a9e
+                };
+                tile = tile.child(
+                    right(
+                        format!("{delta}{unit}"),
+                        11.,
+                        if better {
+                            MINT
+                        } else if worse {
+                            ROSE
+                        } else {
+                            MUTED
+                        },
+                        70.,
+                    )
+                    .absolute(w - 82., 9.),
+                );
+            }
+            let cur_val = sel_runs
+                .first()
+                .and_then(|&ri| s.value(&s.data.runs[ri], key))
+                .unwrap_or(last[3]);
+            let val_col = if let Some(al) = top_alert {
+                if al.severity == "error" { ROSE } else { GOLD }
             } else {
-                format!("{}{}", if d > 0. { "+" } else { "" }, num(d))
+                WHITE
             };
-            let better = if matches!(prefix(key), "loss" | "perf" | "rnd") {
-                d < 0.
-            } else {
-                d > 0.
-            };
-            let worse = if matches!(prefix(key), "loss" | "perf" | "rnd") {
-                d > 0.
-            } else {
-                d < 0.
-            };
-            spark_col = if better {
-                MINT
-            } else if worse {
-                ROSE
-            } else {
-                0x7a8a9e
-            };
-            tile = tile.child(
-                right(
-                    format!("{delta}{unit}"),
-                    11.,
-                    if better {
-                        MINT
-                    } else if worse {
-                        ROSE
-                    } else {
-                        MUTED
-                    },
-                    70.,
-                )
-                .absolute(w - 82., 9.),
-            );
-        }
-        let cur_val = s
-            .data
-            .runs
-            .iter()
-            .find(|r| id(r) == s.data.focus)
-            .and_then(|r| s.value(r, key))
-            .unwrap_or(last[3]);
-        let val_col = if let Some(al) = alert {
-            if al.severity == "error" { ROSE } else { GOLD }
-        } else {
-            WHITE
-        };
-        let spark_y = (h - 42.).max(26.);
-        tile = tile
-            .child(mono(format!("{}{unit}", num(cur_val)), 18.5, val_col).absolute(12., (h - 32.).max(30.)))
-            .child(spark(&smooth, sw, spark_col).absolute(w - sw - 12., spark_y));
-        if min_v.is_finite() && max_v.is_finite() {
-            let range_txt = format!("↓{}  ↑{}", num(min_v), num(max_v));
-            let base_tip = format!(
-                "{key}: cur {}{unit}  ·  min {}{unit}  ·  max {}{unit}",
-                num(cur_val),
-                num(min_v),
-                num(max_v)
-            );
-            let full_tip = if let Some(al) = alert {
-                format!("{base_tip}  ·  ALERT: {} ({})", al.title, al.detail)
-            } else {
-                base_tip
-            };
+            let spark_y = (h - 42.).max(26.);
             tile = tile
-                .child(
-                    right(range_txt, 9.5, MUTED, (sw + 12.).min(w * 0.56))
-                        .absolute(w - (sw + 12.).min(w * 0.56) - 12., (h - 15.).max(52.)),
-                )
-                .help(full_tip);
+                .child(mono(format!("{}{unit}", num(cur_val)), 18.5, val_col).absolute(12., (h - 32.).max(30.)))
+                .child(spark(&smooth, sw, spark_col).absolute(w - sw - 12., spark_y));
+            if min_v.is_finite() && max_v.is_finite() {
+                let range_txt = format!("↓{}  ↑{}", num(min_v), num(max_v));
+                let base_tip = format!(
+                    "{key}: cur {}{unit}  ·  min {}{unit}  ·  max {}{unit}",
+                    num(cur_val),
+                    num(min_v),
+                    num(max_v)
+                );
+                let full_tip = if let Some(al) = top_alert {
+                    format!("{base_tip}  ·  ALERT: {} ({})", al.title, al.detail)
+                } else {
+                    base_tip
+                };
+                tile = tile
+                    .child(
+                        right(range_txt, 9.5, MUTED, (sw + 12.).min(w * 0.56))
+                            .absolute(w - (sw + 12.).min(w * 0.56) - 12., (h - 15.).max(52.)),
+                    )
+                    .help(full_tip);
+            }
+        } else {
+            let txt = if s.wall_loading.as_deref() == Some(s.data.focus.as_str()) {
+                "Loading…"
+            } else {
+                "No samples"
+            };
+            tile = tile.child(label(txt, 11.5, MUTED).absolute(12., (h - 26.).max(28.)));
+            if let Some(al) = top_alert {
+                tile = tile.help(format!("{key}  ·  ALERT: {} ({})", al.title, al.detail));
+            }
         }
     } else {
-        let txt = if s.wall_loading.as_deref() == Some(s.data.focus.as_str()) {
-            "Loading…"
-        } else {
-            "No samples"
-        };
-        tile = tile.child(label(txt, 11.5, MUTED).absolute(12., (h - 26.).max(28.)));
-        if let Some(al) = alert {
-            tile = tile.help(format!("{key}  ·  ALERT: {} ({})", al.title, al.detail));
+        // Multi-run mode: overlaid colored sparklines + per-run colored readouts & alerts
+        let mut spark_lines: Vec<(u32, bool, Vec<Sample>)> = Vec::new();
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        let mut tip_parts: Vec<String> = Vec::new();
+        let mut rows_data: Vec<(u32, String, bool, Option<&cache::AlertItem>)> = Vec::new();
+        for &ri in sel_runs {
+            let r = &s.data.runs[ri];
+            let rh = id(r);
+            let col = s.color(r);
+            let is_focus = rh == s.data.focus;
+            let raw_line = series_map
+                .and_then(|m| m.get(rh))
+                .map_or(&[][..], Vec::as_slice);
+            if !raw_line.is_empty() {
+                let mut smooth = raw_line.to_vec();
+                let x_off = s.axis_offset(r, &s.x);
+                if x_off > 0.0 {
+                    for p in &mut smooth {
+                        p[0] += x_off;
+                    }
+                }
+                for p in raw_line {
+                    let lo = if p[1].is_finite() { p[1].min(p[3]) } else { p[3] };
+                    let hi = if p[2].is_finite() { p[2].max(p[3]) } else { p[3] };
+                    min_v = min_v.min(lo);
+                    max_v = max_v.max(hi);
+                }
+                for i in 1..smooth.len() {
+                    smooth[i][3] += s.ema * (smooth[i - 1][3] - smooth[i][3]);
+                }
+                spark_lines.push((col, is_focus, smooth));
+            }
+            let val_opt = s
+                .value(r, key)
+                .or_else(|| raw_line.last().map(|p| p[3]));
+            let val_s = val_opt
+                .map(|v| format!("{}{unit}", num(v)))
+                .unwrap_or_else(|| "—".into());
+            let al = s.index.metric_alerts.get(&(rh.to_owned(), key.to_owned()));
+            let rn = sweeps::run_display(r);
+            if let Some(a) = al {
+                tip_parts.push(format!("{rn}: {val_s} [⚠ {}]", a.title));
+            } else {
+                tip_parts.push(format!("{rn}: {val_s}"));
+            }
+            rows_data.push((col, val_s, is_focus, al));
         }
+
+        tile = tile.child(
+            right(format!("{} runs", sel_runs.len()), 9.5, MUTED, 54.).absolute(w - 64., 10.),
+        );
+
+        let sw = (w * 0.44).min(132.);
+        let left_w = (w - sw - 26.).max(64.);
+        let show_cap = if rows_data.len() > 4 { 3 } else { rows_data.len() };
+        let row_count = if rows_data.len() > 4 { 4 } else { show_cap.max(1) };
+        let avail_y = (h - 28.).max(28.);
+        let row_step = (avail_y / row_count as f32).clamp(11.5, 19.);
+        let fsize = if row_count <= 2 { 13. } else if row_count == 3 { 11.5 } else { 10.5 };
+        for (ri, (col, val_s, is_focus, al)) in rows_data.iter().take(show_cap).enumerate() {
+            let ry = 25. + ri as f32 * row_step;
+            let vcol = if let Some(a) = al {
+                if a.severity == "error" { ROSE } else { GOLD }
+            } else if *is_focus {
+                WHITE
+            } else {
+                0xC7D4E3
+            };
+            tile = tile
+                .child(rect(5., 5., *col, 2.5).absolute(12., ry + (fsize * 0.38)))
+                .child(
+                    mono(val_s, fsize, vcol)
+                        .w((left_w - if al.is_some() { 24. } else { 12. }).max(24.))
+                        .truncate_fade()
+                        .absolute(21., ry),
+                );
+            if let Some(a) = al {
+                tile = tile.child(alert_icon(&a.severity, 9.5).absolute(12. + left_w - 11., ry + 2.));
+            }
+        }
+        if rows_data.len() > 4 {
+            let ry = 25. + 3. * row_step;
+            tile = tile.child(
+                mono(format!("+{} more", rows_data.len() - 3), 9.5, MUTED).absolute(21., ry),
+            );
+        }
+
+        if !spark_lines.is_empty() {
+            let sh = (h - 42.).clamp(24., 36.);
+            let sy = (h - sh - 16.).max(24.);
+            tile = tile.child(spark_multi(&spark_lines, sw, sh).absolute(w - sw - 10., sy));
+        } else {
+            tile = tile.child(label("Loading…", 11., MUTED).absolute(w - sw - 6., (h - 30.).max(28.)));
+        }
+        if min_v.is_finite() && max_v.is_finite() {
+            let range_txt = format!("↓{}  ↑{}", num(min_v), num(max_v));
+            tile = tile.child(
+                right(range_txt, 9.5, MUTED, (sw + 10.).min(w * 0.56))
+                    .absolute(w - (sw + 10.).min(w * 0.56) - 10., (h - 15.).max(52.)),
+            );
+        }
+        tile = tile.help(format!("{key}  ·  {}", tip_parts.join("  |  ")));
     }
     let metric = key.to_owned();
     let ctx_metric = key.to_owned();
@@ -363,11 +563,17 @@ fn tile(s: &State, key: &str, line: &[Sample], w: f32, h: f32, drop_target: bool
 }
 fn ordered_keys(s: &State) -> Vec<String> {
     let env_k = focused_env(s);
-    let mut keys: Vec<String> = if let Some(r) = s.data.runs.iter().find(|r| id(r) == s.data.focus) {
-        metrics(r)
-            .filter(|k| s.data.series.contains_key(*k))
-            .map(String::from)
-            .collect()
+    let sel_runs = selected_wall_runs(s);
+    let mut keys: Vec<String> = if !sel_runs.is_empty() {
+        let mut set = BTreeSet::new();
+        for &ri in &sel_runs {
+            for k in metrics(&s.data.runs[ri]) {
+                if s.data.series.contains_key(k) {
+                    set.insert(k.to_owned());
+                }
+            }
+        }
+        set.into_iter().collect()
     } else {
         s.data.series.keys().cloned().collect()
     };
@@ -375,10 +581,11 @@ fn ordered_keys(s: &State) -> Vec<String> {
     keys.sort_by_key(|k| {
         let custom = custom_order.iter().position(|v| v == k);
         let fallback = DEFAULT_ORDER.iter().position(|v| *v == k.as_str());
-        let alerting = s
-            .index
-            .metric_alerts
-            .contains_key(&(s.data.focus.clone(), k.clone()));
+        let alerting = sel_runs.iter().any(|&ri| {
+            s.index
+                .metric_alerts
+                .contains_key(&(id(&s.data.runs[ri]).to_owned(), k.clone()))
+        });
         (
             !alerting,
             !s.wall.is_pinned(env_k, k),
@@ -698,34 +905,40 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
                 .absolute(0., 38.),
         );
     }
-    let h = (available / 3.).clamp(66., 84.);
+    let sel_runs = selected_wall_runs(s);
+    let h = if sel_runs.len() >= 3 {
+        (available / 3.).clamp(78., 96.)
+    } else {
+        (available / 3.).clamp(66., 84.)
+    };
     let mut grid = scroll("metric-wall", inner_w, available);
     for chunk in keys.chunks(cols) {
         let mut row = el().size(inner_w, h);
         for (i, key) in chunk.iter().enumerate() {
-            let data = &s.data.series[key];
             let drop_target = s.wall.drag_over.as_deref() == Some(key.as_str());
             let mut cache = s.plots.borrow_mut();
             let slot = cache.tiles.entry(key.clone()).or_default();
             let loading = s.wall_loading.as_deref() == Some(s.data.focus.as_str());
-            let cur_bits = s
-                .data
-                .runs
-                .iter()
-                .find(|r| id(r) == s.data.focus)
-                .and_then(|r| s.value(r, key))
-                .map(f32::to_bits)
-                .unwrap_or(0);
-            let alert_sev_rank: u8 = match s
-                .index
-                .metric_alerts
-                .get(&(s.data.focus.clone(), key.clone()))
-                .map(|a| a.severity.as_str())
-            {
-                Some("error") => 2,
-                Some("warn") => 1,
-                _ => 0,
-            };
+            let mut vals_sig: u64 = 0xcbf29ce484222325u64 ^ (sel_runs.len() as u64);
+            let mut alert_sev_rank: u8 = 0;
+            for &ri in &sel_runs {
+                let r = &s.data.runs[ri];
+                let rh = id(r);
+                let col = s.color(r);
+                let bits = s.value(r, key).map(f32::to_bits).unwrap_or(0);
+                let ar: u8 = match s
+                    .index
+                    .metric_alerts
+                    .get(&(rh.to_owned(), key.clone()))
+                    .map(|a| a.severity.as_str())
+                {
+                    Some("error") => 2,
+                    Some("warn") => 1,
+                    _ => 0,
+                };
+                alert_sev_rank = alert_sev_rank.max(ar);
+                vals_sig = vals_sig.wrapping_mul(0x100000001b3) ^ u64::from(bits) ^ (u64::from(col) << 32) ^ u64::from(ar);
+            }
             let spec = (
                 s.data.focus.clone(),
                 width,
@@ -736,14 +949,12 @@ pub fn metric_wall_panel(s: &State, runs: &[usize], w: f32, height: f32) -> El {
                 drop_target,
                 loading,
                 s.metric_gen(key),
-                cur_bits,
+                s.index.selected_sig,
+                vals_sig,
                 alert_sev_rank,
             );
             let cell = slot.get(spec, || {
-                let line = data
-                    .get(&s.data.focus)
-                    .map_or(&[][..], Vec::as_slice);
-                tile(s, key, line, width, h, drop_target)
+                tile(s, key, &sel_runs, width, h, drop_target)
             });
             row = row.child(cell.clone().absolute(i as f32 * width, 0.));
         }

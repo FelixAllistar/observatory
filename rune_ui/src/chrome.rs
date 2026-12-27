@@ -9,22 +9,29 @@ fn logo_pixels() -> &'static rune::Pixels {
 }
 
 pub fn header(s: &State, w: f32, cx: &Cx<State>) -> El {
+    let brand = el()
+        .size(134., 34.)
+        .no_window_drag()
+        .radius(4.)
+        .hover_fill(c(RAISED))
+        .key("brand-home")
+        .role("button")
+        .label("Observatory Home")
+        .focusable(true)
+        .help("Return to Home".to_owned())
+        .child(
+            el().size(24., 24.)
+                .pixels(logo_pixels())
+                .absolute(6., 5.),
+        )
+        .child(display("Observatory", 16., WHITE).absolute(36., 6.))
+        .on_press(|s: &mut State| s.enter_home());
     let mut bar = el()
         .size(w, 42.)
         .fill(c(BG))
         .window_drag()
         .child(rule(w, 1.).absolute(0., 41.))
-        .child(
-            el().size(24., 24.)
-                .pixels(logo_pixels())
-                .absolute(12., 9.),
-        )
-        .child(
-            display("Observatory", 16., WHITE)
-                .no_window_drag()
-                .on_press(|s: &mut State| s.enter_home())
-                .absolute(42., 10.),
-        );
+        .child(brand.absolute(6., 4.));
 
     if !s.auth {
         // Spatial breadcrumb + environment switcher

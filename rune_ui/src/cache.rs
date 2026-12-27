@@ -11,7 +11,7 @@ pub struct PlotCache {
     pub star_hi: Slot<(plots::StarKey, usize), Option<El>>,
     pub dag: Slot<overview::DagKey, overview::DagGraph>,
     pub dag_edges: Slot<overview::DagEdgeKey, (El, Vec<(f32, f32, String)>)>,
-    pub tiles: std::collections::BTreeMap<String, Slot<(String, f32, f32, bool, bool, u32, bool, bool, u64, u32, u8), El>>,
+    pub tiles: std::collections::BTreeMap<String, Slot<(String, f32, f32, bool, bool, u32, bool, bool, u64, u64, u64, u8), El>>,
 }
 
 pub struct Slot<K, V>(Option<(K, V)>);
@@ -216,17 +216,39 @@ impl RunIndex {
             set.insert(String::new());
             set.into_iter().collect()
         });
-        index.metrics = keys.into_iter().map(String::from).collect();
-        let defaults = ["uptime", "steps", "epoch", "score"];
-        index.axes.extend(defaults.map(String::from));
-        index.axes.extend(
-            index
-                .metrics
-                .iter()
-                .filter(|k| !defaults.contains(&k.as_str()))
-                .cloned(),
-        );
-        index.axes.extend(config);
+        let mut metrics_sorted: Vec<String> = keys.into_iter().map(String::from).collect();
+        metrics_sorted.sort_by(|a, b| {
+            let rank = |k: &str| match k {
+                "env/score" => 0u8,
+                "score" => 1,
+                _ => 2,
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+                .then_with(|| a.cmp(b))
+        });
+        index.metrics = metrics_sorted;
+        let defaults = ["env/score", "uptime", "steps", "epoch", "score"];
+        let mut axes_vec: Vec<String> = Vec::new();
+        for d in defaults {
+            if d != "env/score" || index.metrics.iter().any(|m| m == "env/score") {
+                axes_vec.push(d.to_owned());
+            }
+        }
+        for m in &index.metrics {
+            if !axes_vec.iter().any(|x| x == m) {
+                axes_vec.push(m.clone());
+            }
+        }
+        let mut cfg_sorted: Vec<String> = config.into_iter().collect();
+        cfg_sorted.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+        for c_k in cfg_sorted {
+            if !axes_vec.iter().any(|x| x == &c_k) {
+                axes_vec.push(c_k);
+            }
+        }
+        index.axes = axes_vec;
         index.lineage_offsets = compute_lineage_offsets(all, &s.data.experiments);
         let (alerts, active_alerts, active_error_alerts, run_alerts, metric_alerts) =
             evaluate_alerts(s, all);
