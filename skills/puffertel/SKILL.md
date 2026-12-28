@@ -5,7 +5,7 @@ description: Manage the local PufferTel Blood telemetry hub, remote SSH boxes (V
 
 # PufferTel CLI (`puffertel`)
 
-`puffertel` (installed at `~/.local/bin/puffertel`) manages the local native **Blood** telemetry hub (`http://127.0.0.1:8420`, Zstd-compressed journal + live append log), multiplexed OpenSSH `ControlMaster` `.puf` pullers for remote boxes, and the native Windows/Linux **Observatory** UI.
+`puffertel` (installed at `~/.local/bin/puffertel`, a **100% pure-Blood** single native binary — zero bash, zero Python) manages the local telemetry hub (`http://127.0.0.1:8420`, Zstd-compressed `PTZ1` journal + live append log), multiplexed OpenSSH `ControlMaster` `.puf` pullers for remote boxes, and the native Windows/Linux **Observatory** UI.
 
 ## Core Rules
 - **Never spawn `--agent` manually.** `puffertel add-box` and `puffertel start` automatically spawn and detach (`setsid`) one background puller per box in `~/.config/puffertel/boxes.conf`.
@@ -43,7 +43,7 @@ puffertel add-box craftax_4090 root@71.221.8.74 59931 /workspace/craftax_v4/logs
 # Remove a box (stops its puller and removes from boxes.conf; un-ended runs from removed boxes auto-stop)
 puffertel remove-box <NAME>
 
-# Delete runs from live frames.log (run before `compact`) or clear demo runs
+# Delete runs safely across both live frames.log and Zstd frames.log.zst (with .bak backups) or clear demo runs
 puffertel delete-run <run_hash_or_run_id_substr>
 puffertel clear-demo
 

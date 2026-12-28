@@ -391,7 +391,8 @@ priv fn first_split_http(s: str, sep: str) -> str {
 }
 
 priv fn run_puffertel_cli(home: str, args: Vec<str>) -> Reply needs { std.sys.Process } {
-    let cmd = std.sys.command("$home/.local/bin/puffertel")
+    let bin = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "$home/.local/bin/puffertel" }
+    let cmd = std.sys.command(bin)
     for i in 0..args.len() {
         std.sys.arg(mut cmd, args[i])
     }

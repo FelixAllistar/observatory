@@ -1,0 +1,863 @@
+namespace blood_hub
+
+pub struct CliCtx {
+    pub home: str,
+    pub self_bin: str,
+    pub repo_root: str,
+    pub conf_dir: str,
+    pub state_dir: str,
+    pub boxes_path: str,
+    pub log_path: str,
+    pub port: u16,
+    pub token: str,
+    pub read_token: str,
+    pub data_dir: str,
+    pub puf_dir: str,
+    pub checkpoints_dir: str,
+    pub socket_path: str,
+    pub eval_allow: str,
+}
+
+priv fn load_cli_ctx() -> CliCtx needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process } {
+    let home = env_or("HOME", ".")
+    let self_raw = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "$home/.local/bin/puffertel" }
+    let self_bin = std.sys.Fs.resolve(self_raw) catch { std.sys.IoError { .. } => self_raw.clone() }
+    let repo_root = std.path.parent(self_bin) catch { NotFound => "." }
+    let settings = ensure_config(home)
+    let port_s = env_or("PUF_PORT", settings.lookup("port") ?? "8420")
+    let port = (std.num.parse_u64(port_s) catch { std.Malformed { .. } => 8420, std.Overflow { .. } => 8420 }).to_u16()
+    let base_share = "$home/.local/share/puffertel"
+    let data_dir = settings.lookup("data") ?? "$base_share/data"
+    let puf_dir = settings.lookup("puf") ?? "$base_share/puf"
+    let ckpt_dir = settings.lookup("checkpoints") ?? "$base_share/checkpoints"
+    let state_dir = "$home/.local/state/puffertel"
+    let conf_dir = "$home/.config/puffertel"
+    let _ = try std.sys.Fs.make_dir_all(state_dir)
+    let _ = try std.sys.Fs.make_dir_all(puf_dir)
+    let _ = try std.sys.Fs.make_dir_all(data_dir)
+    let _ = try std.sys.Fs.make_dir_all(ckpt_dir)
+    let boxes_path = "$conf_dir/boxes.conf"
+    if !(std.sys.Fs.exists(boxes_path) catch { std.sys.IoError { .. } => false }) {
+        let _ = try std.sys.Fs.write(boxes_path, Vec.new())
+    }
+    CliCtx {
+        home: home,
+        self_bin: self_bin,
+        repo_root: repo_root,
+        conf_dir: conf_dir,
+        state_dir: state_dir.clone(),
+        boxes_path: boxes_path,
+        log_path: "$state_dir/server.log",
+        port: port,
+        token: settings.lookup("token") ?? "",
+        read_token: settings.lookup("read") ?? "",
+        data_dir: data_dir,
+        puf_dir: puf_dir,
+        checkpoints_dir: ckpt_dir,
+        socket_path: settings.lookup("socket") ?? "/tmp/puffer_tel.sock",
+        eval_allow: settings.lookup("eval_allow") ?? "",
+    }
+}
+
+priv fn read_pid_file(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let s = txt.trim()
+    if s.is_empty() { return .None }
+    let pid = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if pid < 2 { return .None }
+    .Some(pid)
+}
+
+priv fn pid_file_alive(pid_path: str, self_bin: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(pid) = read_pid_file(pid_path) else { return .None }
+    if (try std.sys.Process.kill(pid, 0)) is .Err(_) {
+        return .None
+    }
+    // Verify /proc/<pid>/exe matches our binary (or previous puffer_tel_server name) so recycled PIDs are never killed
+    if (try std.sys.Fs.read_link("/proc/$pid/exe")) is .Ok(exe) {
+        if exe.starts_with(self_bin) || exe.contains("puffertel") || exe.contains("puffer_tel_server") {
+            return .Some(pid)
+        }
+        return .None
+    }
+    .Some(pid)
+}
+
+priv fn stop_pid_file(pid_path: str, self_bin: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if pid_file_alive(pid_path, self_bin) is .Some(pid) {
+        let _ = try std.sys.Process.kill(pid, 15) // SIGTERM
+        for _ in 0..100 {
+            if pid_file_alive(pid_path, self_bin).is_none() {
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 30000000 })
+        }
+        if pid_file_alive(pid_path, self_bin).is_some() {
+            std.sys.Stdio.eprintln("Failed to stop PID $pid")
+            return false
+        }
+    }
+    let _ = try std.sys.Fs.remove(pid_path)
+    true
+}
+
+priv fn spawn_detached(bin: str, args: Vec<str>, log_path: str, cwd: str) -> Option<u32> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let out_stream: std.sys.Stream = if log_path.is_empty() {
+        .Null
+    } else {
+        .File { path: log_path.clone(), append: true }
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: out_stream.clone(),
+        stderr: out_stream,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child_res = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = child_res else { return .None }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => .Some(pid),
+        .Err(std.sys.IoDetachError { child: c, error: _ }) => {
+            std.sys.IoChild.abort(move c)
+            .None
+        },
+    }
+}
+
+priv struct BoxEntry {
+    name: str,
+    uri: str,
+    key: str,
+}
+
+priv fn load_boxes(path: str) -> Vec<BoxEntry> needs { std.sys.Fs } {
+    let out: Vec<BoxEntry> = Vec.new()
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return out,
+        std.Malformed { .. } => return out,
+    }
+    let lines = txt.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("#") { continue }
+        let sp = ln.find(" ") catch { NotFound => continue }
+        let name = ln[0..sp].trim()
+        let rest = ln[sp + 1..ln.len()].trim()
+        let sp2 = rest.find(" ") catch { NotFound => rest.len() }
+        let uri = rest[0..sp2].trim()
+        let key = if sp2 < rest.len() { rest[sp2 + 1..rest.len()].trim() } else { "" }
+        if !name.is_empty() && !uri.is_empty() {
+            out.push(BoxEntry { name: name, uri: uri, key: key })
+        }
+    }
+    out
+}
+
+priv fn parse_ssh_uri(uri: str) -> Option<(str, str, str)> {
+    if !uri.starts_with("ssh://") { return .None }
+    let rest = uri[6..uri.len()]
+    let slash = rest.find("/") catch { NotFound => return .None }
+    let host_port = rest[0..slash]
+    let path = rest[slash..rest.len()]
+    if !safe_remote_path(path) { return .None }
+    let colon = host_port.find(":") catch { NotFound => return .None }
+    let host = host_port[0..colon]
+    let port_s = host_port[colon + 1..host_port.len()]
+    if host.is_empty() || port_s.is_empty() { return .None }
+    for i in 0..port_s.len() {
+        let b = port_s.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    .Some((host.clone(), port_s.clone(), path.clone()))
+}
+
+priv fn safe_ssh_host(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 { return false }
+    let first = s.byte(0)
+    let ok0 = (first >= 48 && first <= 57) || (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95
+    if !ok0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 95 || b == 46 || b == 64 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn sync_box(ctx: CliCtx, b: BoxEntry) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !safe_key(b.name) { return false }
+    let .Some((host, ssh_port, rpath)) = parse_ssh_uri(b.uri) else {
+        std.sys.Stdio.eprintln("Invalid SSH URL for ${b.name}")
+        return false
+    }
+    let key = b.key.clone()
+    if key.is_empty() {
+        let def_key = "${ctx.home}/.ssh/vast_ed25519"
+        if (std.sys.Fs.exists(def_key) catch { std.sys.IoError { .. } => false }) {
+            key = def_key
+        }
+    }
+    let pid_file = "${ctx.state_dir}/box-${b.name}.pid"
+    if pid_file_alive(pid_file, ctx.self_bin).is_some() {
+        return true
+    }
+    let args: Vec<str> = [
+        "--agent", "http://127.0.0.1:${ctx.port}",
+        "--box", b.name.clone(),
+        "--ssh", host,
+        "--ssh-port", ssh_port,
+        "--ssh-key", key,
+        "--puf-dir", rpath,
+        "--data-dir", ctx.data_dir.clone(),
+    ]
+    let .Some(pid) = spawn_detached(ctx.self_bin, args, ctx.log_path, "") else {
+        std.sys.Stdio.eprintln("Failed spawning puller for ${b.name}")
+        return false
+    }
+    let _ = try std.sys.Fs.write(pid_file, std.bytes.of_str("$pid\n"))
+    true
+}
+
+priv fn cli_start(ctx: CliCtx, extra: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let spid = "${ctx.state_dir}/server.pid"
+    if pid_file_alive(spid, ctx.self_bin).is_none() {
+        let args: Vec<str> = [
+            "--port", "${ctx.port}",
+            "--data-dir", ctx.data_dir.clone(),
+            "--puf-dir", ctx.puf_dir.clone(),
+            "--socket", ctx.socket_path.clone(),
+            "--checkpoint-dir", ctx.checkpoints_dir.clone(),
+            "--ui-dir", "${ctx.repo_root}/ui",
+            "--eval-allow", ctx.eval_allow.clone(),
+        ]
+        for i in 0..extra.len() { args.push(extra[i].clone()) }
+        let .Some(pid) = spawn_detached(ctx.self_bin, args, ctx.log_path, "") else {
+            std.sys.Stdio.eprintln("Failed to spawn PufferTel hub")
+            return false
+        }
+        let _ = try std.sys.Fs.write(spid, std.bytes.of_str("$pid\n"))
+        for _ in 0..300 {
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+            if pid_file_alive(spid, ctx.self_bin).is_none() {
+                let lt = std.sys.Fs.read_text(ctx.log_path) catch {
+                    std.sys.IoError { .. } => "",
+                    std.Malformed { .. } => "",
+                }
+                if !lt.is_empty() {
+                    let ls = lt.lines()
+                    let st = if ls.len() > 5 { ls.len() - 5 } else { 0 }
+                    for j in st..ls.len() { std.sys.Stdio.eprintln(ls[j]) }
+                }
+                return false
+            }
+            if http_hub_ready(ctx.port) {
+                break
+            }
+        }
+    }
+    let boxes = load_boxes(ctx.boxes_path)
+    for i in 0..boxes.len() {
+        let _ = sync_box(ctx, boxes[i])
+    }
+    true
+}
+
+priv fn cli_stop(ctx: CliCtx) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if (try std.sys.Fs.list(ctx.state_dir)) is .Ok(entries) {
+        for i in 0..entries.len() {
+            let n = entries[i].name
+            if n.starts_with("box-") && n.ends_with(".pid") {
+                if !stop_pid_file("${ctx.state_dir}/$n", ctx.self_bin) {
+                    return false
+                }
+            }
+        }
+    }
+    let spid = "${ctx.state_dir}/server.pid"
+    if pid_file_alive(spid, ctx.self_bin).is_some() {
+        if !stop_pid_file(spid, ctx.self_bin) {
+            return false
+        }
+        let _ = try std.sys.Fs.remove(ctx.socket_path)
+    }
+    true
+}
+
+priv fn cli_status(ctx: CliCtx) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let spid = "${ctx.state_dir}/server.pid"
+    if pid_file_alive(spid, ctx.self_bin) is .Some(pid) {
+        let _ = try std.sys.Stdio.write_out("Hub: running at http://127.0.0.1:${ctx.port} (PID $pid)\n")
+    } else {
+        let _ = try std.sys.Stdio.write_out("Hub: stopped\n")
+    }
+    let boxes = load_boxes(ctx.boxes_path)
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        let pfile = "${ctx.state_dir}/box-${b.name}.pid"
+        if pid_file_alive(pfile, ctx.self_bin) is .Some(pid) {
+            let _ = try std.sys.Stdio.write_out("Box ${b.name}: pulling (PID $pid) <- ${b.uri}\n")
+        } else {
+            let _ = try std.sys.Stdio.write_out("Box ${b.name}: STOPPED <- ${b.uri}\n")
+        }
+    }
+    0
+}
+
+priv fn cli_logs(ctx: CliCtx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(ctx.log_path) catch { std.sys.IoError { .. } => false }) {
+        let _ = try std.sys.Fs.write(ctx.log_path, Vec.new())
+    }
+    let off: u64 = 0
+    if (try std.sys.Fs.read(ctx.log_path)) is .Ok(raw) {
+        off = raw.len()
+        let txt = utf8_lossy(raw.view_of(), 0, raw.len())
+        let ls = txt.lines()
+        let start = if ls.len() > 60 { ls.len() - 60 } else { 0 }
+        for i in start..ls.len() {
+            let _ = try std.sys.Stdio.write_out("${ls[i]}\n")
+        }
+    }
+    while true {
+        std.sys.Clock.sleep(std.time.Duration { ns: 250000000 })
+        let st = std.sys.Fs.stat(ctx.log_path) catch { std.sys.IoError { .. } => continue }
+        if st.len < off { off = 0 }
+        if st.len > off {
+            let chunk = load_file_slice(ctx.log_path, off, st.len - off)
+            if !chunk.is_empty() {
+                off += chunk.len()
+                let _ = try std.sys.Stdio.write_out(chunk.view_of())
+            }
+        }
+    }
+    0
+}
+
+priv fn cli_add_or_remove_box(ctx: CliCtx, adding: bool, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    if args.is_empty() || !safe_key(args[0]) {
+        std.sys.Stdio.eprintln("Usage: puffertel add-box NAME USER@HOST PORT /REMOTE/PUF [KEY] | remove-box NAME")
+        return 2
+    }
+    let name = args[0]
+    let new_uri = ""
+    let new_key = ""
+    if adding {
+        if args.len() < 4 {
+            std.sys.Stdio.eprintln("Usage: puffertel add-box NAME USER@HOST PORT /REMOTE/PUF [KEY]")
+            return 2
+        }
+        let host = args[1]
+        let port_s = args[2]
+        let rpath = args[3]
+        new_key = if args.len() >= 5 { args[4].clone() } else { "" }
+        if !safe_ssh_host(host) || !rpath.starts_with("/") || !safe_remote_path(rpath) || new_key.contains("\n") {
+            std.sys.Stdio.eprintln("Invalid box host, port, or remote path")
+            return 2
+        }
+        for i in 0..port_s.len() {
+            let b = port_s.byte(i)
+            if b < 48 || b > 57 {
+                std.sys.Stdio.eprintln("Invalid SSH port: $port_s")
+                return 2
+            }
+        }
+        new_uri = "ssh://$host:$port_s$rpath"
+    }
+    let _ = stop_pid_file("${ctx.state_dir}/box-$name.pid", ctx.self_bin)
+    let boxes = load_boxes(ctx.boxes_path)
+    let out = std.bytes.Bytes.new()
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        if b.name == name { continue }
+        if b.key.is_empty() {
+            out.push_str("${b.name} ${b.uri}\n")
+        } else {
+            out.push_str("${b.name} ${b.uri} ${b.key}\n")
+        }
+    }
+    if adding {
+        if new_key.is_empty() {
+            out.push_str("$name $new_uri\n")
+        } else {
+            out.push_str("$name $new_uri $new_key\n")
+        }
+    }
+    let _ = try std.sys.Fs.write(ctx.boxes_path, std.bytes.Bytes.into_vec(move out))
+    if adding {
+        let _ = cli_start(ctx, Vec.new())
+        if pid_file_alive("${ctx.state_dir}/box-$name.pid", ctx.self_bin) is .Some(pid) {
+            let _ = try std.sys.Stdio.write_out("Added box $name (puller PID $pid)\n")
+            return 0
+        }
+        std.sys.Stdio.eprintln("Added box $name (puller failed to start — check puffertel logs)")
+        return 1
+    }
+    let _ = try std.sys.Stdio.write_out("Removed box $name\n")
+    0
+}
+
+priv fn cli_boxes(ctx: CliCtx) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let boxes = load_boxes(ctx.boxes_path)
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        let st = if pid_file_alive("${ctx.state_dir}/box-${b.name}.pid", ctx.self_bin) is .Some(pid) {
+            "running (PID $pid)"
+        } else {
+            "stopped"
+        }
+        let _ = try std.sys.Stdio.write_out("${b.name}  [$st]  ${b.uri}  ${b.key}\n")
+    }
+    0
+}
+
+priv fn expand_tilde(path: str, home: str) -> str {
+    if path.starts_with("~/") {
+        "$home/${path[2..path.len()]}"
+    } else {
+        path.clone()
+    }
+}
+
+priv fn cli_launch(ctx: CliCtx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        let _ = try std.sys.Stdio.write_out("Usage: puffertel launch <BOX> --cmd \"...\" [--workdir DIR] [--config FILE] [--remote-config PATH] [--name TAG]\n")
+        return 0
+    }
+    let box_name = args[0]
+    let remote_cmd = opt_val(args, "--cmd", "")
+    if remote_cmd.is_empty() {
+        std.sys.Stdio.eprintln("`puffertel launch` requires --cmd \"...\"")
+        return 2
+    }
+    let workdir_arg = opt_val(args, "--workdir", "")
+    let cfg_arg = opt_val(args, "--config", "")
+    let rcfg_arg = opt_val(args, "--remote-config", "")
+    let name_tag = opt_val(args, "--name", "puf_train")
+
+    let boxes = load_boxes(ctx.boxes_path)
+    let hit: Option<BoxEntry> = .None
+    for i in 0..boxes.len() {
+        if boxes[i].name == box_name { hit = .Some(boxes[i].clone()); break }
+    }
+    let .Some(b) = hit else {
+        std.sys.Stdio.eprintln("Box '$box_name' not found in ${ctx.boxes_path}. Add it first with `puffertel add-box`.")
+        return 1
+    }
+    let .Some((host, ssh_port, rpath)) = parse_ssh_uri(b.uri) else {
+        std.sys.Stdio.eprintln("Invalid SSH URI for $box_name")
+        return 1
+    }
+    let workdir = if !workdir_arg.is_empty() {
+        workdir_arg
+    } else {
+        let p1 = std.path.parent(rpath) catch { NotFound => "/workspace" }
+        std.path.parent(p1) catch { NotFound => "/workspace" }
+    }
+    let key = expand_tilde(b.key, ctx.home)
+
+    if !cfg_arg.is_empty() {
+        if !(std.sys.Fs.exists(cfg_arg) catch { std.sys.IoError { .. } => false }) {
+            std.sys.Stdio.eprintln("Local config not found: $cfg_arg")
+            return 1
+        }
+        let base = if (try std.path.parent(cfg_arg)) is .Ok(p) {
+            if cfg_arg.len() > p.len() + 1 { cfg_arg[p.len() + 1..cfg_arg.len()].clone() } else { cfg_arg.clone() }
+        } else {
+            cfg_arg.clone()
+        }
+        let rcfg = if rcfg_arg.is_empty() { "$workdir/$base" } else { rcfg_arg }
+        let scmd = std.sys.command("scp")
+        std.sys.arg(mut scmd, "-oBatchMode=yes")
+        std.sys.arg(mut scmd, "-oConnectTimeout=10")
+        std.sys.arg(mut scmd, "-oControlMaster=auto")
+        std.sys.arg(mut scmd, "-oControlPath=/tmp/puf_ssh_%C")
+        std.sys.arg(mut scmd, "-oControlPersist=120")
+        if !key.is_empty() {
+            std.sys.arg(mut scmd, "-i")
+            std.sys.arg(mut scmd, key)
+        }
+        std.sys.arg(mut scmd, "-P")
+        std.sys.arg(mut scmd, ssh_port)
+        std.sys.arg(mut scmd, cfg_arg)
+        std.sys.arg(mut scmd, "$host:$rcfg")
+        let sres = try std.sys.Process.run_status(scmd)
+        let .Ok(sout) = sres else { std.sys.Stdio.eprintln("scp failed"); return 1 }
+        if !(sout.status is .Code { code: 0 }) {
+            std.sys.Stdio.eprintln("scp failed")
+            return 1
+        }
+        let _ = try std.sys.Stdio.write_out("Uploaded config -> $box_name:$rcfg\n")
+    }
+
+    let log_file = "/tmp/$name_tag.log"
+    let remote_script = "cd ${std.os.shell_quote(workdir)} && nohup bash -lc ${std.os.shell_quote(remote_cmd)} > ${std.os.shell_quote(log_file)} 2>&1 < /dev/null & echo $!"
+    let cmd = std.sys.command("ssh")
+    std.sys.arg(mut cmd, "-oBatchMode=yes")
+    std.sys.arg(mut cmd, "-oConnectTimeout=10")
+    std.sys.arg(mut cmd, "-oControlMaster=auto")
+    std.sys.arg(mut cmd, "-oControlPath=/tmp/puf_ssh_%C")
+    std.sys.arg(mut cmd, "-oControlPersist=120")
+    if !key.is_empty() {
+        std.sys.arg(mut cmd, "-i")
+        std.sys.arg(mut cmd, key)
+    }
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, ssh_port)
+    std.sys.arg(mut cmd, host)
+    std.sys.arg(mut cmd, remote_script)
+    let res = try std.sys.Process.run_status(cmd)
+    let .Ok(out) = res else { std.sys.Stdio.eprintln("ssh launch failed"); return 1 }
+    if !(out.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln("ssh launch failed")
+        return 1
+    }
+    let pid_s = out.stdout.trim()
+    let _ = try std.sys.Stdio.write_out("Launched on $box_name (PID $pid_s, workdir=$workdir, log=$log_file)\n")
+    0
+}
+
+priv fn run_inherit(bin: str, args: Vec<str>, cwd: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(bin)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let ch = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = ch else {
+        std.sys.Stdio.eprintln("Failed to launch $bin")
+        return 1
+    }
+    let ex = std.sys.IoChild.wait(move child) catch { std.sys.IoError { .. } => return 1 }
+    match ex {
+        .Code { code } => code,
+        .Signal { .. } => 1,
+        _ => 1,
+    }
+}
+
+priv fn cli_rune(ctx: CliCtx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    if !http_hub_ready(ctx.port) {
+        let _ = cli_start(ctx, Vec.new())
+    }
+    let use_wsl = false
+    let rest: Vec<str> = Vec.new()
+    for i in 0..args.len() {
+        if i == 0 && args[i] == "--wsl" {
+            use_wsl = true
+        } else {
+            rest.push(args[i].clone())
+        }
+    }
+    if !use_wsl {
+        if (try std.sys.Fs.list("/mnt/c/Users")) is .Ok(users) {
+            for i in 0..users.len() {
+                if users[i].kind != .Dir { continue }
+                let cand = "/mnt/c/Users/${users[i].name}/AppData/Local/Observatory/Observatory.exe"
+                if (std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }) {
+                    let _ = spawn_detached(cand, rest, "", "")
+                    return 0
+                }
+            }
+        }
+    }
+    let ui_dir = "${ctx.repo_root}/rune_ui"
+    let rc = run_inherit("cargo", ["build", "--release", "--locked"], ui_dir)
+    if rc != 0 { return rc }
+    run_inherit("$ui_dir/target/release/puffertel-rune", rest, "")
+}
+
+priv fn cli_build_win(ctx: CliCtx) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let out_u = run_cmd_stdout("cmd.exe", ["/c", "echo %USERPROFILE%"], 4096)
+    let win_profile = utf8_lossy(out_u.view_of(), 0, out_u.len()).trim()
+    if win_profile.is_empty() {
+        std.sys.Stdio.eprintln("Failed resolving Windows USERPROFILE via cmd.exe")
+        return 1
+    }
+    let out_p = run_cmd_stdout("wslpath", ["-u", win_profile], 4096)
+    let wsl_home = utf8_lossy(out_p.view_of(), 0, out_p.len()).trim()
+    if wsl_home.is_empty() {
+        std.sys.Stdio.eprintln("Failed converting Windows path via wslpath")
+        return 1
+    }
+    let win_dir = "$wsl_home/AppData/Local/Observatory"
+    let build_dir = "$win_dir/build"
+    let _ = try std.sys.Fs.make_dir_all(build_dir)
+    let rc1 = run_inherit("rsync", ["-a", "--delete", "--exclude", "target", "--exclude", "dist", "${ctx.repo_root}/rune_ui/", "$build_dir/"], "")
+    if rc1 != 0 { return rc1 }
+    let cargo_exe = "$wsl_home/.cargo/bin/cargo.exe"
+    let rc2 = run_inherit(cargo_exe, ["build", "--release", "--locked"], build_dir)
+    if rc2 != 0 { return rc2 }
+    let dst = "$win_dir/Observatory.exe"
+    let old = "$win_dir/Observatory.old.exe"
+    let _ = try std.sys.Fs.remove(old)
+    if (std.sys.Fs.exists(dst) catch { std.sys.IoError { .. } => false }) {
+        let _ = try std.sys.Fs.rename(dst, old)
+    }
+    if (try std.sys.Fs.copy_file("$build_dir/target/release/puffertel-rune.exe", dst)) is .Err(_) {
+        std.sys.Stdio.eprintln("Failed copying built Observatory.exe to $dst")
+        return 1
+    }
+    let _ = try std.sys.Fs.remove(old)
+    let _ = try std.sys.Stdio.write_out("Built $dst\n")
+    0
+}
+
+priv fn cli_share(ctx: CliCtx) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let cf_bin = if (std.sys.Fs.exists("${ctx.home}/.local/bin/cloudflared") catch { std.sys.IoError { .. } => false }) {
+        "${ctx.home}/.local/bin/cloudflared"
+    } else {
+        "cloudflared"
+    }
+    let was_running = pid_file_alive("${ctx.state_dir}/server.pid", ctx.self_bin).is_some()
+    let _ = cli_stop(ctx)
+    if !cli_start(ctx, ["--require-auth", "--share"]) {
+        return 1
+    }
+    let _ = try std.sys.Stdio.write_out("Starting Cloudflare Quick Tunnel for http://127.0.0.1:${ctx.port}...\n")
+    let _ = try std.sys.Stdio.write_out("Read token:  ${ctx.read_token}\nAdmin token: ${ctx.token}\nPress Ctrl+C to stop sharing.\n")
+    let rc = run_inherit(cf_bin, ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:${ctx.port}"], "")
+    let _ = cli_stop(ctx)
+    if was_running {
+        let _ = cli_start(ctx, Vec.new())
+    }
+    rc
+}
+
+priv fn send_unix_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    (try std.sys.Net.send(fd, data)).is_ok()
+}
+
+priv fn cli_demo(ctx: CliCtx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    if !http_hub_ready(ctx.port) {
+        if !cli_start(ctx, Vec.new()) { return 1 }
+    }
+    let n_runs = std.num.parse_u64(opt_val(args, "--runs", "4")) catch { std.Malformed { .. } => 4, std.Overflow { .. } => 4 }
+    let steps_per = std.num.parse_u64(opt_val(args, "--steps", "40")) catch { std.Malformed { .. } => 40, std.Overflow { .. } => 40 }
+    let now_ns = std.time.wall_ns().to_u64()
+    for ri in 0..n_runs {
+        let fd_res = try std.os.unix_connect(ctx.socket_path)
+        let .Ok(fd) = fd_res else {
+            std.sys.Stdio.eprintln("Cannot connect to Unix socket ${ctx.socket_path}")
+            return 1
+        }
+        // Prefix bytes 0x5e, 0x7a so hex_encode starts with "5e7a" for `puffertel clear-demo`
+        let rid = "demo_run_$ri"
+        let env_s = if ri % 2 == 0 { "craftax" } else { "nethack" }
+        let host_s = "demo-box"
+        let batch = std.bytes.Bytes.new()
+
+        // Frame 1: RUN_START
+        let p1 = std.bytes.Bytes.new()
+        p1.push_byte(94)  // 0x5e
+        p1.push_byte(122) // 0x7a
+        p1.push_u16_le((ri + 1).to_u16())
+        p1.push_u32_le(((now_ns / 1000) % 4294967295).to_u32())
+        p1.push_u64_le(now_ns + ri * 1000)
+        p1.push_u16_le(env_s.len().to_u16())
+        p1.push_u16_le(rid.len().to_u16())
+        p1.push_u16_le(host_s.len().to_u16())
+        p1.push_u16_le(1)
+        p1.push_str(env_s)
+        p1.push_str(rid)
+        p1.push_str(host_s)
+        let ck = "train.learning_rate"
+        let cv = "0.0003"
+        p1.push_u16_le(ck.len().to_u16())
+        p1.push_u16_le(cv.len().to_u16())
+        p1.push_str(ck)
+        p1.push_str(cv)
+        batch.push_u32_le(MAGIC_PUF1)
+        batch.push_byte(1)
+        batch.push_byte(0)
+        batch.push_u16_le(0)
+        batch.push_u32_le(p1.len().to_u32())
+        batch.push_u32_le(1)
+        batch.push_bytes(p1.view_of())
+
+        // Frame 2: SCHEMA (env/score, loss/entropy, SPS)
+        let p2 = std.bytes.Bytes.new()
+        let cols: Vec<str> = ["env/score", "loss/entropy", "SPS"]
+        p2.push_u16_le(0)
+        p2.push_u16_le(cols.len().to_u16())
+        for ci in 0..cols.len() {
+            p2.push_u16_le(cols[ci].len().to_u16())
+            p2.push_str(cols[ci])
+        }
+        batch.push_u32_le(MAGIC_PUF1)
+        batch.push_byte(2)
+        batch.push_byte(0)
+        batch.push_u16_le(0)
+        batch.push_u32_le(p2.len().to_u32())
+        batch.push_u32_le(2)
+        batch.push_bytes(p2.view_of())
+
+        // Frame 3: METRICS ticks
+        for ti in 1..=steps_per {
+            let pm = std.bytes.Bytes.new()
+            let st_u64 = ti * 5000000
+            let up_f = (ti * 10).to_f32()
+            let score_f = (ti.to_f64() * (2.2 + ri.to_f64() * 0.4)).to_f32()
+            let ent_f = (0.5 - ti.to_f64() * 0.006).to_f32()
+            let sps_f = (320000.0 + (ri * 15000).to_f64()).to_f32()
+            pm.push_u64_le(st_u64)
+            pm.push_u32_le(std.f32.to_bits(up_f))
+            pm.push_u32_le(ti.to_u32())
+            pm.push_u32_le(std.f32.to_bits(score_f))
+            pm.push_u32_le(std.f32.to_bits(ent_f))
+            pm.push_u32_le(std.f32.to_bits(sps_f))
+            batch.push_u32_le(MAGIC_PUF1)
+            batch.push_byte(3)
+            batch.push_byte(0)
+            batch.push_u16_le(3)
+            batch.push_u32_le(pm.len().to_u32())
+            batch.push_u32_le((2 + ti).to_u32())
+            batch.push_bytes(pm.view_of())
+        }
+
+        // Frame 6: RUN_END (24 bytes: steps u64, uptime f32, epoch u32, reason u32, final_score f32)
+        let pe = std.bytes.Bytes.new()
+        let fscore = (steps_per.to_f64() * (2.2 + ri.to_f64() * 0.4)).to_f32()
+        pe.push_u64_le(steps_per * 5000000)
+        pe.push_u32_le(std.f32.to_bits((steps_per * 10).to_f32()))
+        pe.push_u32_le(steps_per.to_u32())
+        pe.push_u32_le(0)
+        pe.push_u32_le(std.f32.to_bits(fscore))
+        batch.push_u32_le(MAGIC_PUF1)
+        batch.push_byte(6)
+        batch.push_byte(0)
+        batch.push_u16_le(0)
+        batch.push_u32_le(pe.len().to_u32())
+        batch.push_u32_le((3 + steps_per).to_u32())
+        batch.push_bytes(pe.view_of())
+
+        let _ = send_unix_all(fd, batch.view_of())
+        let _ = try std.sys.Net.close(move fd)
+    }
+    let _ = try std.sys.Stdio.write_out("Streamed $n_runs synthetic demo run(s) ($steps_per ticks each) to ${ctx.socket_path}\n")
+    0
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+    let cmd = if args.is_empty() { "help" } else { args[0] }
+    let rest: Vec<str> = Vec.new()
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    if cmd == "serve" {
+        return run_server(rest)
+    }
+    let ctx = load_cli_ctx()
+    if cmd == "start" || cmd == "web" {
+        if !cli_start(ctx, rest) { return 1 }
+        let _ = try std.sys.Stdio.write_out("http://127.0.0.1:${ctx.port}\n")
+        return 0
+    }
+    if cmd == "stop" {
+        return if cli_stop(ctx) { 0 } else { 1 }
+    }
+    if cmd == "status" {
+        return cli_status(ctx)
+    }
+    if cmd == "logs" {
+        return cli_logs(ctx)
+    }
+    if cmd == "compact" {
+        let was_running = pid_file_alive("${ctx.state_dir}/server.pid", ctx.self_bin).is_some()
+        if was_running && !cli_stop(ctx) { return 1 }
+        let jpath = "${ctx.data_dir}/frames.log"
+        let (raw_in, zst_out) = compact_journal_zstd(jpath)
+        if raw_in == 0 {
+            let _ = try std.sys.Stdio.write_out("Nothing new to compact in $jpath\n")
+        } else {
+            let _ = try std.sys.Stdio.write_out("Compacted $raw_in raw bytes -> $zst_out bytes in $jpath.zst\n")
+        }
+        if was_running { let _ = cli_start(ctx, Vec.new()) }
+        return 0
+    }
+    if cmd == "clear-demo" || cmd == "delete-run" {
+        let is_demo = cmd == "clear-demo"
+        let target = if rest.is_empty() { "" } else { rest[0] }
+        if !is_demo && target.is_empty() {
+            std.sys.Stdio.eprintln("Usage: puffertel delete-run <run_hash_or_id_substr>")
+            return 2
+        }
+        let was_running = pid_file_alive("${ctx.state_dir}/server.pid", ctx.self_bin).is_some()
+        if was_running && !cli_stop(ctx) { return 1 }
+        let jpath = "${ctx.data_dir}/frames.log"
+        let (matched, dropped, kept) = delete_runs_from_journal(jpath, is_demo, target)
+        if matched == 0 {
+            let _ = try std.sys.Stdio.write_out("No matching runs found; journal untouched.\n")
+        } else {
+            let _ = try std.sys.Stdio.write_out("Removed $matched run(s) ($dropped journal records); kept $kept records (backups saved as .bak).\n")
+        }
+        if was_running { let _ = cli_start(ctx, Vec.new()) }
+        return 0
+    }
+    if cmd == "add-box" {
+        return cli_add_or_remove_box(ctx, true, rest)
+    }
+    if cmd == "remove-box" {
+        return cli_add_or_remove_box(ctx, false, rest)
+    }
+    if cmd == "boxes" {
+        return cli_boxes(ctx)
+    }
+    if cmd == "view" {
+        return cli_view(ctx.conf_dir, rest)
+    }
+    if cmd == "exp" {
+        return cli_exp(ctx.data_dir, rest)
+    }
+    if cmd == "report" {
+        return cli_report(ctx.data_dir, rest)
+    }
+    if cmd == "query" {
+        return cli_query(ctx.port, ctx.token, rest)
+    }
+    if cmd == "config" {
+        return cli_config(ctx.port, ctx.token, rest)
+    }
+    if cmd == "launch" {
+        return cli_launch(ctx, rest)
+    }
+    if cmd == "export" {
+        return cli_export(ctx.port, ctx.token, ctx.data_dir, rest)
+    }
+    if cmd == "rune" {
+        return cli_rune(ctx, rest)
+    }
+    if cmd == "build-win" {
+        return cli_build_win(ctx)
+    }
+    if cmd == "token" {
+        let _ = try std.sys.Stdio.write_out("Admin token ${ctx.token}\nRead link http://127.0.0.1:${ctx.port}/auth/login?token=${ctx.read_token}\n")
+        return 0
+    }
+    if cmd == "share" {
+        return cli_share(ctx)
+    }
+    if cmd == "demo" {
+        return cli_demo(ctx, rest)
+    }
+    let _ = try std.sys.Stdio.write_out("puffertel (100% Blood)\n  puffertel start|stop|status|logs|compact|demo|clear-demo|delete-run|rune|build-win|web|boxes|view|exp|report|query|config|launch|export|token|share\n  puffertel add-box NAME USER@HOST PORT /REMOTE/PUF [KEY] | remove-box NAME\n  puffertel --agent HUB_URL --box NAME --puf-dir DIR --admin-token TOKEN\n")
+    0
+}

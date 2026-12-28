@@ -1,0 +1,318 @@
+namespace blood_hub
+
+pub struct PfsPoint {
+    pub x: f64,
+    pub lo: f64,
+    pub hi: f64,
+    pub mean: f64,
+}
+
+pub struct HttpResp {
+    pub code: u32,
+    pub body: Vec<u8>,
+}
+
+priv fn parse_status_code(hdr: str) -> u32 {
+    let lines = hdr.lines()
+    if lines.is_empty() { return 0 }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2 { return 0 }
+    (std.num.parse_u64(parts[1].trim()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }).to_u32()
+}
+
+priv fn decode_chunked_body(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let off: u64 = 0
+    while off < n {
+        let crlf = off
+        while crlf + 1 < n && !(raw[crlf] == 13 && raw[crlf + 1] == 10) {
+            crlf += 1
+        }
+        if crlf + 1 >= n { break }
+        let line = utf8_lossy(raw, off, crlf - off).trim()
+        let semi = line.find(";") catch { NotFound => line.len() }
+        let hex_s = line[0..semi].trim()
+        let chunk_len: u64 = 0
+        for i in 0..hex_s.len() {
+            let b = hex_s.byte(i)
+            let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+                else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+                else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+                else { break }
+            chunk_len = chunk_len * 16 + d
+        }
+        off = crlf + 2
+        if chunk_len == 0 || off + chunk_len > n { break }
+        out.push_bytes(raw[off..off + chunk_len])
+        off += chunk_len
+        if off + 1 < n && raw[off] == 13 && raw[off + 1] == 10 {
+            off += 2
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn http_request(
+    port: u16,
+    method: str,
+    path: str,
+    token: str,
+    content_type: str,
+    body: [u8],
+    timeout_secs: i64,
+) -> Option<HttpResp> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+    let fd_res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: timeout_secs, nsec: 0 }))
+    let .Ok(fd) = fd_res else { return .None }
+
+    let req = std.bytes.Bytes.with_capacity(256 + body.len())
+    req.push_str("$method $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n")
+    if !token.is_empty() {
+        req.push_str("Authorization: Bearer $token\r\n")
+    }
+    if !content_type.is_empty() {
+        req.push_str("Content-Type: $content_type\r\n")
+    }
+    if !body.is_empty() {
+        req.push_str("Content-Length: ${body.len()}\r\n")
+    }
+    req.push_str("\r\n")
+    if !body.is_empty() {
+        req.push_bytes(body)
+    }
+
+    if (try std.sys.Net.send(fd, req.view_of())) is .Err(_) {
+        let _ = try std.sys.Net.close(move fd)
+        return .None
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut raw, 65536) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { break }
+        if raw.len() > 67108864 { break }
+    }
+    let _ = try std.sys.Net.close(move fd)
+
+    let v = raw.view_of()
+    let .Some(hend) = find_header_end(v) else { return .None }
+    let hdr_s = utf8_lossy(v, 0, hend)
+    let code = parse_status_code(hdr_s)
+    let low = ascii_lower(hdr_s)
+    let payload = if low.contains("transfer-encoding: chunked") {
+        decode_chunked_body(v[hend..v.len()])
+    } else {
+        let out: Vec<u8> = Vec.with_capacity(v.len() - hend)
+        for i in hend..v.len() { out.push(v[i]) }
+        out
+    }
+    .Some(HttpResp { code: code, body: move payload })
+}
+
+pub fn http_get(port: u16, path: str, token: str) -> Option<HttpResp> needs { std.sys.Net } {
+    let empty: Vec<u8> = Vec.new()
+    http_request(port, "GET", path, token, "", empty.view_of(), 10)
+}
+
+pub fn http_hub_ready(port: u16) -> bool needs { std.sys.Net } {
+    let empty: Vec<u8> = Vec.new()
+    if http_request(port, "GET", "/", "", "", empty.view_of(), 1) is .Some(resp) {
+        resp.code >= 200 && resp.code < 500
+    } else {
+        false
+    }
+}
+
+pub fn decode_pfs1_checked(raw: [u8]) -> Result<Map<str, Vec<PfsPoint>>, str> {
+    if raw.len() < 16 || read_u32_le(raw, 0) != MAGIC_PFS1 {
+        return .Err("Invalid PFS1 payload (len=${raw.len()})")
+    }
+    let count = read_u32_le(raw, 4).to_u64()
+    let off: u64 = 16
+    let out: Map<str, Vec<PfsPoint>> = Map.new()
+    for _ in 0..count {
+        if off + 16 > raw.len() {
+            return .Err("Truncated PFS1 run header")
+        }
+        let rhash = hex_encode(raw, off, 8)
+        let n = read_u32_le(raw, off + 8).to_u64()
+        off += 16
+        if off + 16 * n > raw.len() {
+            return .Err("Truncated PFS1 series for $rhash (n=$n)")
+        }
+        let pts: Vec<PfsPoint> = Vec.with_capacity(n)
+        for i in 0..n {
+            let x = std.f32.from_bits(read_u32_le(raw, off + i * 4)).to_f64()
+            let lo = std.f32.from_bits(read_u32_le(raw, off + (n + i) * 4)).to_f64()
+            let hi = std.f32.from_bits(read_u32_le(raw, off + (2 * n + i) * 4)).to_f64()
+            let mean = std.f32.from_bits(read_u32_le(raw, off + (3 * n + i) * 4)).to_f64()
+            if !std.f64.is_finite(x) || !std.f64.is_finite(lo) || !std.f64.is_finite(hi) || !std.f64.is_finite(mean) {
+                continue
+            }
+            let a_lo = if lo < 0.0 { -lo } else { lo }
+            let a_hi = if hi < 0.0 { -hi } else { hi }
+            let a_m = if mean < 0.0 { -mean } else { mean }
+            let scale = std.f64.max(1.0, std.f64.max(a_lo, std.f64.max(a_hi, a_m)))
+            let tol = 0.0001 * scale
+            if lo > mean + tol || mean > hi + tol || lo > hi + tol {
+                return .Err("PFS1 column-order invariant violated for $rhash at x=$x: min=$lo mean=$mean max=$hi")
+            }
+            pts.push(PfsPoint { x: x, lo: lo, hi: hi, mean: mean })
+        }
+        out.insert(rhash, pts)
+        off += 16 * n
+    }
+    .Ok(out)
+}
+
+pub fn fmt_fixed(v: f64, dec: u64) -> str {
+    if !std.f64.is_finite(v) { return "-" }
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    if dec == 0 {
+        let iv = (a + 0.5).to_u64()
+        return if neg && iv > 0 { "-$iv" } else { "$iv" }
+    }
+    let mult: u64 = 1
+    for _ in 0..dec { mult *= 10 }
+    let scaled = (a * mult.to_f64() + 0.5).to_u64()
+    let whole = scaled / mult
+    let frac = scaled % mult
+    let out = std.bytes.Bytes.new()
+    if neg && scaled > 0 { out.push_byte(45) }
+    out.push_u64(whole)
+    out.push_byte(46)
+    let f_s = "$frac"
+    if f_s.len() < dec {
+        for _ in 0..(dec - f_s.len()) { out.push_byte(48) }
+    }
+    out.push_str(f_s)
+    out.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+pub fn fmt_x_axis(v: f64, axis: str) -> str {
+    if axis == "uptime" {
+        if v >= 3600.0 { return "${fmt_fixed(v / 3600.0, 2)}h" }
+        if v >= 60.0 { return "${fmt_fixed(v / 60.0, 1)}m" }
+        return "${fmt_fixed(v, 0)}s"
+    }
+    let a = if v < 0.0 { -v } else { v }
+    if a >= 1000000000.0 { return "${fmt_fixed(v / 1000000000.0, 2)}B" }
+    if a >= 1000000.0 { return "${fmt_fixed(v / 1000000.0, 1)}M" }
+    if a >= 1000.0 { return "${fmt_fixed(v / 1000.0, 1)}K" }
+    fmt_fixed(v, 0)
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    for _ in 0..(width - s.len()) { out.push_byte(32) }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _ in 0..(width - s.len()) { out.push_byte(32) }
+    out.push_str(s)
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn trunc_str(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    let cut = s.floor_char_boundary(max_len)
+    s[0..cut].clone()
+}
+
+pub fn parse_at_value(tok: str, axis: str) -> Result<f64, str> {
+    let s = ascii_lower(tok.trim())
+    if s.is_empty() { return .Err("Empty --at token") }
+    let split: u64 = 0
+    while split < s.len() {
+        let b = s.byte(split)
+        if (b >= 48 && b <= 57) || b == 46 {
+            split += 1
+        } else {
+            break
+        }
+    }
+    if split == 0 {
+        return .Err("Invalid --at value: $tok")
+    }
+    let num_s = s[0..split].trim()
+    let unit = s[split..s.len()].trim()
+    let val = std.num.parse_f64(num_s) catch { std.Malformed { .. } => return .Err("Invalid number in --at: $tok") }
+    if axis == "uptime" {
+        if unit.is_empty() || unit == "s" { return .Ok(val) }
+        if unit == "m" || unit == "min" { return .Ok(val * 60.0) }
+        if unit == "h" || unit == "hr" { return .Ok(val * 3600.0) }
+        return .Err("Unknown uptime unit '$unit' in $tok (use s, m, h)")
+    }
+    if unit.is_empty() { return .Ok(val) }
+    if unit == "k" { return .Ok(val * 1000.0) }
+    if unit == "m" { return .Ok(val * 1000000.0) }
+    if unit == "b" || unit == "g" { return .Ok(val * 1000000000.0) }
+    .Err("Unknown step unit '$unit' in $tok (use k, M, B)")
+}
+
+test "pfs1 decoder validates min <= mean <= max invariant" {
+    let st = Store.new()
+    // Build one valid run with 2 metrics points
+    let p1 = std.bytes.Bytes.new()
+    p1.push_u64_le(77)
+    p1.push_u64_le(1000)
+    p1.push_u16_le(7)
+    p1.push_u16_le(4)
+    p1.push_u16_le(4)
+    p1.push_u16_le(0)
+    p1.push_str("craftaxrun1host")
+    let f = std.bytes.Bytes.new()
+    f.push_u32_le(MAGIC_PUF1)
+    f.push_byte(1)
+    f.push_byte(0)
+    f.push_u16_le(0)
+    f.push_u32_le(p1.len().to_u32())
+    f.push_u32_le(1)
+    f.push_bytes(p1.view_of())
+
+    let p2 = std.bytes.Bytes.new()
+    p2.push_u16_le(0)
+    p2.push_u16_le(1)
+    p2.push_u16_le(9)
+    p2.push_str("env/score")
+    f.push_u32_le(MAGIC_PUF1)
+    f.push_byte(2)
+    f.push_byte(0)
+    f.push_u16_le(0)
+    f.push_u32_le(p2.len().to_u32())
+    f.push_u32_le(2)
+    f.push_bytes(p2.view_of())
+
+    for step in 1..=4 {
+        let p3 = std.bytes.Bytes.new()
+        p3.push_u64_le(step * 1000)
+        p3.push_u32_le(std.f32.to_bits(step.to_f32()))
+        p3.push_u32_le(step.to_u32())
+        p3.push_u32_le(std.f32.to_bits((step * 10).to_f32()))
+        f.push_u32_le(MAGIC_PUF1)
+        f.push_byte(3)
+        f.push_byte(0)
+        f.push_u16_le(1)
+        f.push_u32_le(p3.len().to_u32())
+        f.push_u32_le((2 + step).to_u32())
+        f.push_bytes(p3.view_of())
+    }
+    let _ = st.ingest(f.view_of(), "s1", "")
+    let h = st.runs[0].hash.clone()
+    let bin = st.encode_pfs1([h.clone()], "env/score", "steps", 4, std.f32.NEG_INFINITY, std.f32.INFINITY)
+    let dec = decode_pfs1_checked(bin.view_of())
+    assert dec.is_ok()
+    let .Ok(m) = dec else { return }
+    let .Some(pts) = m.lookup(h) else { assert false; return }
+    assert pts.len() == 4
+    assert pts[3].mean == 40.0
+    assert parse_at_value("2.5B", "steps") is .Ok(_)
+    assert parse_at_value("30m", "uptime") is .Ok(_)
+}

@@ -4,25 +4,18 @@
 
 ---
 
-## 1. Quick Tunnel (`share.sh`) — Zero Account / Ephemeral
+## 1. Quick Tunnel (`puffertel share`) — Zero Account / Ephemeral
 
 Ideal for sharing a live training sweep link quickly from a workstation or cloud GPU box.
 
 ```bash
-# Optional: download cloudflared (~35 MB) into ~/.local/bin/cloudflared
-./share.sh --install-cloudflared
-
-# Launch server + ephemeral HTTPS tunnel + ASCII QR
-./share.sh --port 8420 -- --socket /tmp/puffer_tel.sock --checkpoint-dir /path/to/ckpts
-
-# Or attach to an already-running local puffer_tel_server
-./share.sh --attach --port 8420
+puffertel share
 ```
 
-- Generates fresh 128-bit hex `read_token` and `admin_token` if not passed via `--read-token` / `--admin-token` or `PUF_READ_TOKEN` / `PUF_ADMIN_TOKEN`.
-- Prints `https://<random>.trycloudflare.com/auth/login?token=<read_token>`. Opening it sets an `HttpOnly; SameSite=Lax; Secure` cookie and strips `?token=` from the URL.
+- Restarts the local Blood hub with `--require-auth --share` and starts `cloudflared tunnel --url http://127.0.0.1:8420`.
+- Prints your 128-bit `read_token` and `admin_token`. Opening `https://<random>.trycloudflare.com/auth/login?token=<read_token>` sets an `HttpOnly; SameSite=Lax; Secure` cookie and strips `?token=` from the URL.
 - **Keep `admin_token` local.** The quick tunnel URL is publicly reachable and rotates on every restart.
-- Stops both `cloudflared` and `puffer_tel_server` cleanly on `Ctrl+C` / `SIGTERM`.
+- Restores your normal local hub cleanly on `Ctrl+C`.
 
 ---
 

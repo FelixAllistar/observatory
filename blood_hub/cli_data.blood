@@ -1,0 +1,1747 @@
+namespace blood_hub
+
+// ---- Shared JSON helpers for CLI data commands ----
+
+priv fn push_json_str_map(mut out: std.bytes.Bytes, m: Map<str, str>) {
+    out.push_byte(123) // '{'
+    let ks = m.keys_view()
+    for i in 0..ks.len() {
+        if i > 0 { out.push_byte(44) }
+        let k = ks[i]
+        push_json_str(mut out, k)
+        out.push_byte(58)
+        push_json_str(mut out, m.lookup(k) ?? "")
+    }
+    out.push_byte(125) // '}'
+}
+
+priv fn push_json_str_vec(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_byte(91) // '['
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(44) }
+        push_json_str(mut out, xs[i])
+    }
+    out.push_byte(93) // ']'
+}
+
+priv fn cursor_str_map(cur: std.json.Cursor) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    let c = cur
+    loop {
+        let nf = c.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        let k = f.key_str() catch { std.json.Bad { .. } => continue }
+        let v = f.value.as_str() catch {
+            std.json.Bad { .. } => {
+                let raw = f.value.raw() catch { std.json.Bad { .. } => Vec.new().view_of() }
+                utf8_lossy(raw, 0, raw.len()).trim()
+            }
+        }
+        m.insert(k, v)
+    }
+    m
+}
+
+priv fn cursor_str_vec(cur: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let c = cur
+    loop {
+        let ne = c.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        if (try el.as_str()) is .Ok(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn write_pretty_json(path: str, raw: str) -> bool needs { std.sys.Fs } {
+    let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(pretty.len() + 1)
+    out.push_str(pretty)
+    out.push_byte(10)
+    if (try std.path.parent(path)) is .Ok(par) {
+        let _ = try std.sys.Fs.make_dir_all(par)
+    }
+    (try std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))).is_ok()
+}
+
+// ---- `puffertel view` ----
+
+priv fn default_view_spec_json(name: str, scope: str, kpis_json: str, grid_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schemaVersion\":2,\"name\":")
+    push_json_str(mut out, name)
+    out.push_str(",\"scope\":")
+    push_json_str(mut out, scope)
+    out.push_str(",\"sidebar_metric\":\"env/score\",\"grid_metrics\":")
+    out.push_str(grid_json)
+    out.push_str(",\"alerts\":[")
+    out.push_str("{\"id\":\"low_sps\",\"label\":\"Low SPS\",\"metric\":\"SPS\",\"op\":\"<\",\"threshold\":150000,\"severity\":\"warn\",\"only_active\":true},")
+    out.push_str("{\"id\":\"entropy_collapse\",\"label\":\"Entropy Collapse\",\"metric\":\"loss/entropy\",\"op\":\"<\",\"threshold\":0.05,\"severity\":\"error\",\"only_active\":true},")
+    out.push_str("{\"id\":\"value_spike\",\"label\":\"Value Loss Spike\",\"metric\":\"loss/value\",\"op\":\">\",\"threshold\":10.0,\"severity\":\"warn\",\"only_active\":true}")
+    out.push_str("],\"pages\":{")
+    out.push_str("\"home\":{\"type\":\"col\",\"children\":[{\"type\":\"env_strip\",\"height\":\"auto\"},{\"type\":\"active_fleet\",\"height\":\"auto\"},{\"type\":\"experiment_dag\",\"weight\":1.0}]},")
+    out.push_str("\"overview\":{\"type\":\"col\",\"children\":[{\"type\":\"active_fleet\",\"height\":\"auto\"},{\"type\":\"experiment_dag\",\"weight\":1.0}]},")
+    out.push_str("\"inspect\":{\"type\":\"col\",\"children\":[{\"type\":\"vitals\",\"height\":58.0},{\"type\":\"hero_chart\",\"weight\":0.50},{\"type\":\"kpi_strip\",\"height\":44.0,\"metrics\":")
+    out.push_str(kpis_json)
+    out.push_str("},{\"type\":\"metric_wall\",\"weight\":0.50}]},")
+    out.push_str("\"curves\":{\"type\":\"col\",\"children\":[{\"type\":\"vitals\",\"height\":58.0},{\"type\":\"curves_grid\",\"weight\":1.0}]},")
+    out.push_str("\"constellation\":{\"type\":\"constellation\"},\"eval\":{\"type\":\"eval_viewer\"},\"checkpoints\":{\"type\":\"checkpoints_view\"}}}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn view_scope_dest(views: str, scope: str) -> Option<str> {
+    if scope == "global" {
+        return .Some("$views/global.json")
+    }
+    if scope.starts_with("env:") {
+        let name = scope[4..scope.len()].trim()
+        if safe_key(name) { return .Some("$views/envs/$name.json") }
+    }
+    if scope.starts_with("run:") {
+        let name = scope[4..scope.len()].trim()
+        if safe_key(name) { return .Some("$views/runs/$name.json") }
+    }
+    .None
+}
+
+priv fn list_json_recursive(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let full = "$dir/${e.name}"
+        if e.kind == .Dir {
+            list_json_recursive(full, mut out)
+        } else if e.name.ends_with(".json") {
+            out.push(full)
+        }
+    }
+}
+
+priv fn patch_json_baseline(raw: str, new_baseline: Option<str>) -> Result<str, str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let kind = cur.kind() catch { std.json.Bad { .. } => return .Err("Invalid JSON object") }
+    if kind != .Object {
+        return .Err("ViewSpec root must be a JSON object")
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 64)
+    out.push_byte(123)
+    let first = true
+    let c = cur
+    loop {
+        let nf = c.next_field() catch { std.json.Bad { .. } => return .Err("Malformed JSON field") }
+        let .Some(f) = nf else { break }
+        let fkey = f.key_str() catch { std.json.Bad { .. } => return .Err("Malformed JSON key") }
+        if fkey == "baseline" { continue }
+        let rv = f.value.raw() catch { std.json.Bad { .. } => return .Err("Malformed field value") }
+        if !first { out.push_byte(44) }
+        first = false
+        push_json_str(mut out, fkey)
+        out.push_byte(58)
+        out.push_bytes(rv)
+    }
+    if new_baseline is .Some(b) {
+        if !first { out.push_byte(44) }
+        out.push_str("\"baseline\":")
+        push_json_str(mut out, b)
+    }
+    out.push_byte(125)
+    let s = out.to_str() catch { std.Malformed { .. } => return .Err("UTF-8 encode error") }
+    .Ok(s)
+}
+
+pub fn cli_view(conf_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let sub = if args.len() > 0 { args[0] } else { "help" }
+    let views = "$conf_dir/views"
+    let _ = try std.sys.Fs.make_dir_all("$views/envs")
+    let _ = try std.sys.Fs.make_dir_all("$views/runs")
+
+    if sub == "init" {
+        let specs: Vec<(str, str)> = [
+            (
+                "$views/global.json",
+                default_view_spec_json(
+                    "Global", "global",
+                    "[{\"key\":\"env/episode_return\",\"label\":\"return\"},{\"key\":\"env/episode_length\",\"label\":\"ep_len\"},{\"key\":\"loss/policy\",\"label\":\"policy\"},{\"key\":\"loss/value\",\"label\":\"value\"},{\"key\":\"loss/entropy\",\"label\":\"entropy\"},{\"key\":\"perf/rollout\",\"label\":\"rollout\",\"unit\":\"s\"}]",
+                    "[\"env/score\",\"env/episode_return\",\"env/episode_length\",\"loss/policy\",\"loss/entropy\",\"SPS\"]",
+                ),
+            ),
+            (
+                "$views/envs/craftax.json",
+                default_view_spec_json(
+                    "Craftax", "env:craftax",
+                    "[{\"key\":\"env/achievement_rate\",\"label\":\"ach\"},{\"key\":\"env/episode_length\",\"label\":\"ep_len\"},{\"key\":\"env/floor_5_troll_mines\",\"label\":\"F5\"},{\"key\":\"env/floor_6_fire_realm\",\"label\":\"F6\"},{\"key\":\"loss/policy\",\"label\":\"policy\"},{\"key\":\"loss/value\",\"label\":\"value\"},{\"key\":\"loss/entropy\",\"label\":\"entropy\"},{\"key\":\"perf/rollout\",\"label\":\"rollout\",\"unit\":\"s\"}]",
+                    "[\"env/score\",\"env/episode_return\",\"env/achievement_rate\",\"env/floor_5_troll_mines\",\"loss/entropy\",\"SPS\"]",
+                ),
+            ),
+            (
+                "$views/envs/nethack.json",
+                default_view_spec_json(
+                    "NetHack", "env:nethack",
+                    "[{\"key\":\"env/max_depth\",\"label\":\"depth\"},{\"key\":\"env/episode_length\",\"label\":\"turns\"},{\"key\":\"env/episode_return\",\"label\":\"return\"},{\"key\":\"env/buys\",\"label\":\"buys\"},{\"key\":\"loss/policy\",\"label\":\"policy\"},{\"key\":\"loss/value\",\"label\":\"value\"},{\"key\":\"loss/entropy\",\"label\":\"entropy\"},{\"key\":\"perf/rollout\",\"label\":\"rollout\",\"unit\":\"s\"}]",
+                    "[\"env/score\",\"env/max_depth\",\"env/episode_length\",\"loss/policy\",\"loss/entropy\",\"SPS\"]",
+                ),
+            ),
+        ]
+        for i in 0..specs.len() {
+            let (p, body) = specs[i]
+            let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+            if !exists {
+                if write_pretty_json(p, body) {
+                    let _ = try std.sys.Stdio.write_out("Created $p\n")
+                }
+            } else {
+                let _ = try std.sys.Stdio.write_out("Exists  $p\n")
+            }
+        }
+        return 0
+    }
+    if sub == "list" {
+        let files: Vec<str> = Vec.new()
+        list_json_recursive(views, mut files)
+        files.sort()
+        for i in 0..files.len() {
+            let _ = try std.sys.Stdio.write_out("${files[i]}\n")
+        }
+        return 0
+    }
+    if sub == "set" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("Usage: puffertel view set <global|env:NAME|run:ID> <file.json>")
+            return 2
+        }
+        let scope = args[1]
+        let src = args[2]
+        let .Some(dest) = view_scope_dest(views, scope) else {
+            std.sys.Stdio.eprintln("Scope must be global, env:<name>, or run:<id>")
+            return 2
+        }
+        let raw = std.sys.Fs.read_text(src) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot read $src"); return 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid UTF-8 in $src"); return 1 },
+        }
+        // Validate JSON syntax before installing
+        let _ = std.json.format_pretty(raw) catch {
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid JSON in $src"); return 1 }
+        }
+        let _ = try std.sys.Fs.write(dest, std.bytes.of_str(raw))
+        let _ = try std.sys.Stdio.write_out("Installed ViewSpec -> $dest\n")
+        return 0
+    }
+    if sub == "baseline" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("Usage: puffertel view baseline <global|env:NAME|run:ID> <run_id_or_hash|none>")
+            return 2
+        }
+        let scope = args[1]
+        let ref_val = args[2].trim()
+        let .Some(dest) = view_scope_dest(views, scope) else {
+            std.sys.Stdio.eprintln("Scope must be global, env:<name>, or run:<id>")
+            return 2
+        }
+        let base_json = if (std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }) {
+            std.sys.Fs.read_text(dest) catch { std.sys.IoError { .. } => "{}", std.Malformed { .. } => "{}" }
+        } else if (std.sys.Fs.exists("$views/global.json") catch { std.sys.IoError { .. } => false }) {
+            std.sys.Fs.read_text("$views/global.json") catch { std.sys.IoError { .. } => "{}", std.Malformed { .. } => "{}" }
+        } else {
+            "{\"schemaVersion\":2}"
+        }
+        let low = ascii_lower(ref_val)
+        let clearing = low == "none" || low == "clear" || low == "off" || low == "-"
+        let patched = patch_json_baseline(base_json, if clearing { .None } else { .Some(ref_val.clone()) })
+        let .Ok(new_json) = patched else {
+            std.sys.Stdio.eprintln("Failed to update baseline JSON in $dest")
+            return 1
+        }
+        if !write_pretty_json(dest, new_json) {
+            std.sys.Stdio.eprintln("Failed writing $dest")
+            return 1
+        }
+        if clearing {
+            let _ = try std.sys.Stdio.write_out("Cleared Ghost Baseline in $dest\n")
+        } else {
+            let _ = try std.sys.Stdio.write_out("Set Ghost Baseline -> $ref_val in $dest (hot-reloads live in Observatory)\n")
+        }
+        return 0
+    }
+    std.sys.Stdio.eprintln("Usage: puffertel view init | list | set <scope> <file.json> | baseline <global|env:NAME|run:ID> <run_id_or_hash|none>")
+    0
+}
+
+// ---- `puffertel exp` ----
+
+pub struct ExpRec {
+    pub id: str,
+    pub title: str,
+    pub env: str,
+    pub parent: str,
+    pub run: str,
+    pub hypothesis: str,
+    pub status: str,
+    pub budget: str,
+    pub metric: str,
+    pub toggles: Map<str, str>,
+    pub diff: Map<str, str>,
+    pub tags: Vec<str>,
+    pub result: str,
+    pub notes: Vec<str>,
+    pub updated_unix: u64,
+}
+
+priv fn load_experiments(path: str) -> Vec<ExpRec> needs { std.sys.Fs } {
+    let out: Vec<ExpRec> = Vec.new()
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return out }
+    if raw.is_empty() { return out }
+    let root = std.json.Cursor.new(raw.view_of())
+    let arr = root.field("experiments") catch { std.json.Bad { .. } => return out }
+    let c = arr
+    loop {
+        let ne = c.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        let eid = el.str_or("id", "") catch { std.json.Bad { .. } => "" }
+        if eid.is_empty() { continue }
+        let toggles = if (el.opt_field("toggles") catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+            cursor_str_map(tc)
+        } else {
+            Map.new()
+        }
+        let diff = if (el.opt_field("diff") catch { std.json.Bad { .. } => .None }) is .Some(dc) {
+            cursor_str_map(dc)
+        } else {
+            Map.new()
+        }
+        let tags = if (el.opt_field("tags") catch { std.json.Bad { .. } => .None }) is .Some(gc) {
+            cursor_str_vec(gc)
+        } else {
+            Vec.new()
+        }
+        let notes = if (el.opt_field("notes") catch { std.json.Bad { .. } => .None }) is .Some(nc) {
+            cursor_str_vec(nc)
+        } else {
+            Vec.new()
+        }
+        out.push(ExpRec {
+            id: eid.clone(),
+            title: el.str_or("title", eid) catch { std.json.Bad { .. } => eid.clone() },
+            env: el.str_or("env", "") catch { std.json.Bad { .. } => "" },
+            parent: el.str_or("parent", "") catch { std.json.Bad { .. } => "" },
+            run: el.str_or("run", "") catch { std.json.Bad { .. } => "" },
+            hypothesis: el.str_or("hypothesis", "") catch { std.json.Bad { .. } => "" },
+            status: el.str_or("status", "planned") catch { std.json.Bad { .. } => "planned" },
+            budget: el.str_or("budget", "") catch { std.json.Bad { .. } => "" },
+            metric: el.str_or("metric", "") catch { std.json.Bad { .. } => "" },
+            toggles: toggles,
+            diff: diff,
+            tags: tags,
+            result: el.str_or("result", "") catch { std.json.Bad { .. } => "" },
+            notes: notes,
+            updated_unix: el.u64_or("updated_unix", 0) catch { std.json.Bad { .. } => 0 },
+        })
+    }
+    out
+}
+
+priv fn push_exp_json(mut out: std.bytes.Bytes, e: ExpRec) {
+    out.push_str("{\"id\":")
+    push_json_str(mut out, e.id)
+    out.push_str(",\"title\":")
+    push_json_str(mut out, e.title)
+    out.push_str(",\"env\":")
+    push_json_str(mut out, e.env)
+    out.push_str(",\"parent\":")
+    push_json_str(mut out, e.parent)
+    out.push_str(",\"run\":")
+    push_json_str(mut out, e.run)
+    out.push_str(",\"hypothesis\":")
+    push_json_str(mut out, e.hypothesis)
+    out.push_str(",\"status\":")
+    push_json_str(mut out, e.status)
+    out.push_str(",\"budget\":")
+    push_json_str(mut out, e.budget)
+    out.push_str(",\"metric\":")
+    push_json_str(mut out, e.metric)
+    out.push_str(",\"toggles\":")
+    push_json_str_map(mut out, e.toggles)
+    if !e.diff.is_empty() {
+        out.push_str(",\"diff\":")
+        push_json_str_map(mut out, e.diff)
+    }
+    out.push_str(",\"tags\":")
+    push_json_str_vec(mut out, e.tags)
+    out.push_str(",\"result\":")
+    push_json_str(mut out, e.result)
+    out.push_str(",\"notes\":")
+    push_json_str_vec(mut out, e.notes)
+    out.push_str(",\"updated_unix\":${e.updated_unix}}")
+}
+
+priv fn save_experiments(path: str, exps: Vec<ExpRec>) -> bool needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(exps.len() * 512 + 32)
+    out.push_str("{\"experiments\":[")
+    for i in 0..exps.len() {
+        if i > 0 { out.push_byte(44) }
+        push_exp_json(mut out, exps[i])
+    }
+    out.push_str("]}")
+    let raw = out.to_str() catch { std.Malformed { .. } => "{\"experiments\":[]}" }
+    write_pretty_json(path, raw)
+}
+
+priv fn parse_kv_items(items: Vec<str>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for i in 0..items.len() {
+        let it = items[i].trim()
+        if it.is_empty() { continue }
+        if (try it.find("=")) is .Ok(eq) {
+            m.insert(it[0..eq].trim(), it[eq + 1..it.len()].trim())
+        } else {
+            m.insert(it, "1")
+        }
+    }
+    m
+}
+
+priv fn format_kv_inline(m: Map<str, str>, sep: str) -> str {
+    let ks = m.keys_view()
+    let out = std.bytes.Bytes.new()
+    for i in 0..ks.len() {
+        if i > 0 { out.push_str(sep) }
+        let k = ks[i]
+        out.push_str("$k=${m.lookup(k) ?? ""}")
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn print_exp_tree(exps: Vec<ExpRec>, ids: Set<str>, parent_id: str, indent: str) needs { std.sys.Stdio } {
+    for i in 0..exps.len() {
+        let e = exps[i]
+        let eff_par = if ids.contains(e.parent) { e.parent } else { "" }
+        if eff_par != parent_id { continue }
+        let kv_src = if !e.diff.is_empty() { e.diff } else { e.toggles }
+        let togs = format_kv_inline(kv_src, ", ")
+        let t_s = if togs.is_empty() { "" } else { " [$togs]" }
+        let res = if e.result.is_empty() { "" } else { " -> ${e.result}" }
+        let _ = try std.sys.Stdio.write_out("${indent}${e.id} (${e.status})${t_s}${res}\n")
+        print_exp_tree(exps, ids, e.id, "$indent  └─ ")
+    }
+}
+
+pub fn cli_exp(data_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        let _ = try std.sys.Stdio.write_out("Usage: puffertel exp add|branch|update|show|delete|list|tree [options]\n")
+        return 0
+    }
+    let path = "$data_dir/experiments.json"
+    let cmd = args[0]
+    let exps = load_experiments(path)
+    let now_s = (std.time.wall_ns() / 1000000000).to_u64()
+
+    if cmd == "list" {
+        let env_f = opt_val(args, "--env", "")
+        for i in 0..exps.len() {
+            let e = exps[i]
+            if !env_f.is_empty() && e.env != env_f { continue }
+            let par = if e.parent.is_empty() { "" } else { " <- ${e.parent}" }
+            let kv_src = if !e.diff.is_empty() { e.diff } else { e.toggles }
+            let togs = format_kv_inline(kv_src, " ")
+            let _ = try std.sys.Stdio.write_out("${pad_right(e.id, 24)} [${pad_right(e.status, 9)}] env=${pad_right(e.env, 8)} $togs$par\n")
+        }
+        return 0
+    }
+    if cmd == "tree" {
+        let env_f = opt_val(args, "--env", "")
+        let rows: Vec<ExpRec> = Vec.new()
+        let ids: Set<str> = Set.new()
+        for i in 0..exps.len() {
+            let e = exps[i]
+            if !env_f.is_empty() && e.env != env_f { continue }
+            let _ = ids.insert(e.id.clone())
+            rows.push(e.clone())
+        }
+        print_exp_tree(rows, ids, "", "")
+        return 0
+    }
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Missing experiment ID for `puffertel exp $cmd`")
+        return 2
+    }
+    let eid = args[1]
+
+    if cmd == "show" {
+        for i in 0..exps.len() {
+            if exps[i].id == eid {
+                let buf = std.bytes.Bytes.new()
+                push_exp_json(mut buf, exps[i])
+                let raw = buf.to_str() catch { std.Malformed { .. } => "{}" }
+                let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+                let _ = try std.sys.Stdio.write_out("$pretty\n")
+                return 0
+            }
+        }
+        std.sys.Stdio.eprintln("Experiment not found: $eid")
+        return 1
+    }
+    if cmd == "delete" {
+        let next: Vec<ExpRec> = Vec.new()
+        let found = false
+        for i in 0..exps.len() {
+            if exps[i].id == eid { found = true } else { next.push(exps[i].clone()) }
+        }
+        if !found {
+            std.sys.Stdio.eprintln("Experiment not found: $eid")
+            return 1
+        }
+        let _ = save_experiments(path, next)
+        let _ = try std.sys.Stdio.write_out("Deleted $eid\n")
+        return 0
+    }
+
+    // Collect repeatable --set and --tag flags
+    let set_items: Vec<str> = Vec.new()
+    let tag_items: Vec<str> = Vec.new()
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--set" && i + 1 < args.len() {
+            set_items.push(args[i + 1].clone())
+            i += 2
+        } else if args[i] == "--tag" && i + 1 < args.len() {
+            tag_items.push(args[i + 1].clone())
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    if cmd == "add" {
+        let env_s = opt_val(args, "--env", "")
+        if env_s.is_empty() {
+            std.sys.Stdio.eprintln("`puffertel exp add` requires --env <ENV>")
+            return 2
+        }
+        let title_s = opt_val(args, "--title", "")
+        let status_s = opt_val(args, "--status", "planned")
+        let next: Vec<ExpRec> = Vec.new()
+        for j in 0..exps.len() {
+            if exps[j].id != eid { next.push(exps[j].clone()) }
+        }
+        next.push(ExpRec {
+            id: eid.clone(),
+            title: if title_s.is_empty() { eid.clone() } else { title_s },
+            env: env_s.clone(),
+            parent: opt_val(args, "--parent", ""),
+            run: opt_val(args, "--run", ""),
+            hypothesis: opt_val(args, "--hypothesis", ""),
+            status: status_s.clone(),
+            budget: opt_val(args, "--budget", ""),
+            metric: opt_val(args, "--metric", ""),
+            toggles: parse_kv_items(set_items),
+            diff: Map.new(),
+            tags: tag_items,
+            result: "",
+            notes: Vec.new(),
+            updated_unix: now_s,
+        })
+        let _ = save_experiments(path, next)
+        let _ = try std.sys.Stdio.write_out("Added experiment $eid ($env_s) [$status_s]\n")
+        return 0
+    }
+    if cmd == "branch" {
+        let par_id = opt_val(args, "--from", "")
+        if par_id.is_empty() {
+            std.sys.Stdio.eprintln("`puffertel exp branch` requires --from <PARENT_ID>")
+            return 2
+        }
+        let par_idx: Option<u64> = .None
+        for j in 0..exps.len() {
+            if exps[j].id == par_id { par_idx = .Some(j); break }
+        }
+        let .Some(pi) = par_idx else {
+            std.sys.Stdio.eprintln("Parent experiment not found: $par_id")
+            return 1
+        }
+        let par = exps[pi]
+        let merged: Map<str, str> = Map.new()
+        let pks = par.toggles.keys_view()
+        for j in 0..pks.len() {
+            let k = pks[j]
+            merged.insert(k.clone(), par.toggles.lookup(k) ?? "")
+        }
+        let overrides = parse_kv_items(set_items)
+        let oks = overrides.keys_view()
+        for j in 0..oks.len() {
+            let k = oks[j]
+            merged.insert(k.clone(), overrides.lookup(k) ?? "")
+        }
+        let tags: Vec<str> = Vec.new()
+        for j in 0..par.tags.len() { tags.push(par.tags[j].clone()) }
+        for j in 0..tag_items.len() {
+            if !tags.contains(tag_items[j]) { tags.push(tag_items[j].clone()) }
+        }
+        let title_s = opt_val(args, "--title", "")
+        let budget_s = opt_val(args, "--budget", "")
+        let metric_s = opt_val(args, "--metric", "")
+        let next: Vec<ExpRec> = Vec.new()
+        for j in 0..exps.len() {
+            if exps[j].id != eid { next.push(exps[j].clone()) }
+        }
+        next.push(ExpRec {
+            id: eid.clone(),
+            title: if title_s.is_empty() { eid.clone() } else { title_s },
+            env: par.env.clone(),
+            parent: par.id.clone(),
+            run: opt_val(args, "--run", ""),
+            hypothesis: opt_val(args, "--hypothesis", ""),
+            status: opt_val(args, "--status", "planned"),
+            budget: if budget_s.is_empty() { par.budget.clone() } else { budget_s },
+            metric: if metric_s.is_empty() { par.metric.clone() } else { metric_s },
+            toggles: merged,
+            diff: overrides,
+            tags: tags,
+            result: "",
+            notes: Vec.new(),
+            updated_unix: now_s,
+        })
+        let _ = save_experiments(path, next)
+        let _ = try std.sys.Stdio.write_out("Branched $eid <- ${par.id} (${par.env})\n")
+        return 0
+    }
+    if cmd == "update" {
+        let hit_idx: Option<u64> = .None
+        for j in 0..exps.len() {
+            if exps[j].id == eid { hit_idx = .Some(j); break }
+        }
+        let .Some(hi) = hit_idx else {
+            std.sys.Stdio.eprintln("Experiment not found: $eid")
+            return 1
+        }
+        let e = exps[hi]
+        let next_title = if flag_present(args, "--title") { opt_val(args, "--title", e.title) } else { e.title.clone() }
+        let next_status = if flag_present(args, "--status") { opt_val(args, "--status", e.status) } else { e.status.clone() }
+        let next_run = if flag_present(args, "--run") { opt_val(args, "--run", e.run) } else { e.run.clone() }
+        let next_hyp = if flag_present(args, "--hypothesis") { opt_val(args, "--hypothesis", e.hypothesis) } else { e.hypothesis.clone() }
+        let next_budget = if flag_present(args, "--budget") { opt_val(args, "--budget", e.budget) } else { e.budget.clone() }
+        let next_metric = if flag_present(args, "--metric") { opt_val(args, "--metric", e.metric) } else { e.metric.clone() }
+        let next_res = if flag_present(args, "--result") { opt_val(args, "--result", e.result) } else { e.result.clone() }
+        let notes = e.notes.clone()
+        if flag_present(args, "--note") {
+            let nt = opt_val(args, "--note", "")
+            if !nt.is_empty() { notes.push(nt) }
+        }
+        let toggles = e.toggles.clone()
+        let diff = e.diff.clone()
+        let kvs = parse_kv_items(set_items)
+        let kks = kvs.keys_view()
+        for j in 0..kks.len() {
+            let k = kks[j]
+            let v = kvs.lookup(k) ?? ""
+            toggles.insert(k.clone(), v.clone())
+            diff.insert(k.clone(), v)
+        }
+        let next: Vec<ExpRec> = Vec.new()
+        for j in 0..exps.len() {
+            if j == hi {
+                next.push(ExpRec {
+                    id: e.id.clone(),
+                    title: next_title.clone(),
+                    env: e.env.clone(),
+                    parent: e.parent.clone(),
+                    run: next_run.clone(),
+                    hypothesis: next_hyp.clone(),
+                    status: next_status.clone(),
+                    budget: next_budget.clone(),
+                    metric: next_metric.clone(),
+                    toggles: toggles.clone(),
+                    diff: diff.clone(),
+                    tags: e.tags.clone(),
+                    result: next_res.clone(),
+                    notes: notes.clone(),
+                    updated_unix: now_s,
+                })
+            } else {
+                next.push(exps[j].clone())
+            }
+        }
+        let _ = save_experiments(path, next)
+        let _ = try std.sys.Stdio.write_out("Updated $eid [$next_status]\n")
+        return 0
+    }
+    std.sys.Stdio.eprintln("Unknown exp subcommand: $cmd")
+    2
+}
+
+// ---- `puffertel report` ----
+
+pub fn cli_report(data_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let sub = if args.len() > 0 { args[0] } else { "help" }
+    let rdir = "$data_dir/reports"
+    let _ = try std.sys.Fs.make_dir_all(rdir)
+    if sub == "attach" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("Usage: puffertel report attach <run_id_or_hash> <file.json|md|txt>")
+            return 2
+        }
+        let run_key = args[1]
+        let src = args[2]
+        if !safe_key(run_key) {
+            std.sys.Stdio.eprintln("Invalid run key: $run_key")
+            return 2
+        }
+        let ext = if src.ends_with(".json") { "json" } else { "md" }
+        let dest = "$rdir/$run_key.$ext"
+        if (try std.sys.Fs.copy_file(src, dest)) is .Err(_) {
+            std.sys.Stdio.eprintln("Failed to copy $src -> $dest")
+            return 1
+        }
+        let _ = try std.sys.Stdio.write_out("Attached report -> $dest\n")
+        return 0
+    }
+    if sub == "show" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: puffertel report show <run_id_or_hash>")
+            return 2
+        }
+        let run_key = args[1]
+        let paths: Vec<str> = ["$rdir/$run_key.json", "$rdir/$run_key.md"]
+        for i in 0..paths.len() {
+            let txt: Option<str> = try std.sys.Fs.read_text(paths[i])
+            if txt is .Some(s) {
+                let _ = try std.sys.Stdio.write_out(s)
+                return 0
+            }
+        }
+        std.sys.Stdio.eprintln("No report attached for $run_key")
+        return 1
+    }
+    std.sys.Stdio.eprintln("Usage: puffertel report attach <run_id_or_hash> <file> | show <run_id_or_hash>")
+    0
+}
+
+// ---- Shared /api/runs parser for query, config, export ----
+
+pub struct RunMeta {
+    pub hash: str,
+    pub run_id: str,
+    pub env: str,
+    pub box_name: str,
+    pub status: str,
+    pub start_unix_ns: u64,
+    pub latest_steps: u64,
+    pub latest_uptime: f64,
+    pub latest_score: Option<f64>,
+    pub latest_sps: Option<f64>,
+    pub final_score: Option<f64>,
+    pub metrics: Vec<str>,
+    pub cfg: Map<str, str>,
+}
+
+priv fn fetch_runs_meta(port: u16, token: str) -> Result<Vec<RunMeta>, str> needs { std.sys.Net } {
+    let .Some(resp) = http_get(port, "/api/runs", token) else {
+        return .Err("Cannot reach hub at http://127.0.0.1:$port")
+    }
+    if resp.code != 200 {
+        return .Err("Hub /api/runs returned HTTP ${resp.code}")
+    }
+    let root = std.json.Cursor.new(resp.body.view_of())
+    let arr = root.field("runs") catch { std.json.Bad { .. } => return .Err("Invalid /api/runs JSON") }
+    let out: Vec<RunMeta> = Vec.new()
+    let c = arr
+    loop {
+        let ne = c.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        let h = el.str_or("run_hash", "") catch { std.json.Bad { .. } => "" }
+        if h.is_empty() { continue }
+        let metrics = if (el.opt_field("metrics") catch { std.json.Bad { .. } => .None }) is .Some(mc) {
+            cursor_str_vec(mc)
+        } else {
+            Vec.new()
+        }
+        let cfg = if (el.opt_field("cfg") catch { std.json.Bad { .. } => .None }) is .Some(cc) {
+            cursor_str_map(cc)
+        } else {
+            Map.new()
+        }
+        out.push(RunMeta {
+            hash: h,
+            run_id: el.str_or("run_id", "") catch { std.json.Bad { .. } => "" },
+            env: el.str_or("env", "") catch { std.json.Bad { .. } => "" },
+            box_name: el.str_or("box", "") catch { std.json.Bad { .. } => "" },
+            status: el.str_or("status", "") catch { std.json.Bad { .. } => "" },
+            start_unix_ns: el.u64_or("start_unix_ns", 0) catch { std.json.Bad { .. } => 0 },
+            latest_steps: el.u64_or("latest_steps", 0) catch { std.json.Bad { .. } => 0 },
+            latest_uptime: el.f64_or("latest_uptime", 0.0) catch { std.json.Bad { .. } => 0.0 },
+            latest_score: el.opt_f64("latest_score") catch { std.json.Bad { .. } => .None },
+            latest_sps: el.opt_f64("latest_sps") catch { std.json.Bad { .. } => .None },
+            final_score: el.opt_f64("final_score") catch { std.json.Bad { .. } => .None },
+            metrics: metrics,
+            cfg: cfg,
+        })
+    }
+    .Ok(out)
+}
+
+priv fn resolve_run_one(runs: Vec<RunMeta>, spec: str) -> Result<u64, str> {
+    let exact: Vec<u64> = Vec.new()
+    for i in 0..runs.len() {
+        if runs[i].hash == spec || runs[i].run_id == spec {
+            exact.push(i)
+        }
+    }
+    if exact.len() == 1 { return .Ok(exact[0]) }
+    if exact.len() > 1 {
+        let best = exact[0]
+        for i in 1..exact.len() {
+            if runs[exact[i]].start_unix_ns > runs[best].start_unix_ns { best = exact[i] }
+        }
+        return .Ok(best)
+    }
+    let pref: Vec<u64> = Vec.new()
+    for i in 0..runs.len() {
+        if runs[i].hash.starts_with(spec) || runs[i].run_id.contains(spec) {
+            pref.push(i)
+        }
+    }
+    if pref.len() == 1 { return .Ok(pref[0]) }
+    if pref.is_empty() { return .Err("Run not found: '$spec'") }
+    let names = std.bytes.Bytes.new()
+    let lim = if pref.len() < 6 { pref.len() } else { 6 }
+    for i in 0..lim {
+        if i > 0 { names.push_str(", ") }
+        let r = runs[pref[i]]
+        names.push_str("${r.run_id} (${trunc_str(r.hash, 8)})")
+    }
+    let ns = names.to_str() catch { std.Malformed { .. } => "" }
+    .Err("Ambiguous run '$spec'; matches: $ns")
+}
+
+priv fn nearest_pfs_point(pts: Vec<PfsPoint>, target: f64, axis: str, buckets: u64) -> Option<PfsPoint> {
+    if pts.is_empty() { return .None }
+    let last_x = pts[pts.len() - 1].x
+    let pad = if axis == "steps" { 100000000.0 } else { 120.0 }
+    if target > last_x * 1.05 + pad { return .None }
+    let best_i: u64 = 0
+    let best_d = std.f64.INFINITY
+    for i in 0..pts.len() {
+        let diff = pts[i].x - target
+        let d = if diff < 0.0 { -diff } else { diff }
+        if d < best_d {
+            best_d = d
+            best_i = i
+        }
+    }
+    let span = std.f64.max(last_x - pts[0].x, 1.0)
+    let b = if buckets == 0 { 1 } else { buckets }
+    let tol = std.f64.max(span / b.to_f64() * 2.5, 0.06 * std.f64.max(target, 1.0))
+    if best_d > tol { return .None }
+    .Some(pts[best_i])
+}
+
+// ---- `puffertel query` ----
+
+pub fn cli_query(port: u16, token: str, args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        let _ = try std.sys.Stdio.write_out(
+            "Usage:\n  puffertel query runs [--env ENV] [--json]\n  puffertel query metrics <RUN> [--json]\n  puffertel query verify\n  puffertel query <METRIC> <RUN1> [RUN2 ...] [--x steps|uptime|epoch] [--buckets 120] [--at 1B,2B,4B] [--all] [--json]\n"
+        )
+        return 0
+    }
+    let runs_res = fetch_runs_meta(port, token)
+    let .Ok(runs) = runs_res else {
+        let .Err(msg) = runs_res else { return 1 }
+        std.sys.Stdio.eprintln(msg)
+        return 1
+    }
+    let sub = args[0]
+    if sub == "runs" {
+        let env_f = opt_val(args, "--env", "")
+        let as_json = flag_present(args, "--json")
+        let idxs: Vec<u64> = Vec.new()
+        for i in 0..runs.len() {
+            if env_f.is_empty() || runs[i].env == env_f { idxs.push(i) }
+        }
+        idxs.sort_by { a, b =>
+            let sa = runs[a].start_unix_ns
+            let sb = runs[b].start_unix_ns
+            if sa < sb { .Less } else if sa > sb { .Greater } else { .Equal }
+        }
+        if as_json {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"runs\":[")
+            for k in 0..idxs.len() {
+                if k > 0 { out.push_byte(44) }
+                let r = runs[idxs[k]]
+                out.push_str("{\"run_hash\":")
+                push_json_str(mut out, r.hash)
+                out.push_str(",\"run_id\":")
+                push_json_str(mut out, r.run_id)
+                out.push_str(",\"env\":")
+                push_json_str(mut out, r.env)
+                out.push_str(",\"box\":")
+                push_json_str(mut out, r.box_name)
+                out.push_str(",\"status\":")
+                push_json_str(mut out, r.status)
+                out.push_str(",\"steps\":${r.latest_steps},\"uptime_s\":${fmt_fixed(r.latest_uptime, 1)}")
+                if r.final_score is .Some(fs) {
+                    out.push_str(",\"final_score\":${fmt_fixed(fs, 4)}")
+                } else {
+                    out.push_str(",\"final_score\":null")
+                }
+                out.push_byte(125)
+            }
+            out.push_str("]}")
+            let raw = out.to_str() catch { std.Malformed { .. } => "{}" }
+            let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+            let _ = try std.sys.Stdio.write_out("$pretty\n")
+        } else {
+            let _ = try std.sys.Stdio.write_out("${pad_right("hash", 8)}  ${pad_right("env", 9)}  ${pad_right("status", 7)}  ${pad_left("steps", 8)}  ${pad_left("score", 8)}  run_id\n")
+            for k in 0..idxs.len() {
+                let r = runs[idxs[k]]
+                let st = fmt_x_axis(r.latest_steps.to_f64(), "steps")
+                let sc = if r.latest_score is .Some(v) {
+                    fmt_fixed(v, 2)
+                } else if r.final_score is .Some(v) {
+                    fmt_fixed(v, 2)
+                } else {
+                    "-"
+                }
+                let _ = try std.sys.Stdio.write_out("${pad_right(trunc_str(r.hash, 8), 8)}  ${pad_right(trunc_str(r.env, 9), 9)}  ${pad_right(trunc_str(r.status, 7), 7)}  ${pad_left(st, 8)}  ${pad_left(sc, 8)}  ${r.run_id}\n")
+            }
+        }
+        return 0
+    }
+    if sub == "metrics" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: puffertel query metrics <RUN> [--json]")
+            return 2
+        }
+        let r_res = resolve_run_one(runs, args[1])
+        let .Ok(ri) = r_res else {
+            let .Err(msg) = r_res else { return 1 }
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+        let r = runs[ri]
+        let keys = r.metrics.clone()
+        keys.sort()
+        if flag_present(args, "--json") {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"run_hash\":")
+            push_json_str(mut out, r.hash)
+            out.push_str(",\"run_id\":")
+            push_json_str(mut out, r.run_id)
+            out.push_str(",\"metrics\":")
+            push_json_str_vec(mut out, keys)
+            out.push_byte(125)
+            let raw = out.to_str() catch { std.Malformed { .. } => "{}" }
+            let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+            let _ = try std.sys.Stdio.write_out("$pretty\n")
+        } else {
+            let _ = try std.sys.Stdio.write_out("# ${r.run_id} (${trunc_str(r.hash, 8)}) — ${keys.len()} metrics\n")
+            for k in 0..keys.len() {
+                let _ = try std.sys.Stdio.write_out("${keys[k]}\n")
+            }
+        }
+        return 0
+    }
+    if sub == "verify" {
+        let checked_runs: u64 = 0
+        let checked_pts: u64 = 0
+        for i in 0..runs.len() {
+            let r = runs[i]
+            if r.metrics.is_empty() { continue }
+            let m = if r.metrics.contains("env/score") { "env/score" } else { r.metrics[0] }
+            let qpath = "/api/series?runs=${url_encode(r.hash)}&metric=${url_encode(m)}&x=steps&buckets=40"
+            let .Some(resp) = http_get(port, qpath, token) else {
+                std.sys.Stdio.eprintln("Failed fetching series for ${r.hash}")
+                return 1
+            }
+            let dec = decode_pfs1_checked(resp.body.view_of())
+            let .Ok(map) = dec else {
+                let .Err(e) = dec else { return 1 }
+                std.sys.Stdio.eprintln(e)
+                return 1
+            }
+            let pts = map.lookup(r.hash) ?? Vec.new()
+            checked_runs += 1
+            checked_pts += pts.len()
+        }
+        let _ = try std.sys.Stdio.write_out("OK: verified PFS1 [x, min, max, mean] invariant (min <= mean <= max) across $checked_runs runs, $checked_pts buckets.\n")
+        return 0
+    }
+
+    // Series query: <METRIC> <RUN1> [RUN2...] [--x ...] [--buckets ...] [--at ...] [--all] [--json]
+    let metric = args[0]
+    let x_axis = opt_val(args, "--x", "steps")
+    let buckets_s = opt_val(args, "--buckets", "120")
+    let buckets = std.num.parse_u64(buckets_s) catch { std.Malformed { .. } => 120, std.Overflow { .. } => 120 }
+    let at_raw = opt_val(args, "--at", "")
+    let show_all = flag_present(args, "--all")
+    let as_json = flag_present(args, "--json")
+
+    let run_specs: Vec<str> = Vec.new()
+    let ai: u64 = 1
+    while ai < args.len() {
+        let tok = args[ai]
+        if tok == "--x" || tok == "--buckets" || tok == "--at" {
+            ai += 2
+        } else if tok == "--all" || tok == "--json" {
+            ai += 1
+        } else {
+            run_specs.push(tok.clone())
+            ai += 1
+        }
+    }
+    if run_specs.is_empty() {
+        std.sys.Stdio.eprintln("Usage: puffertel query <METRIC> <RUN1> [RUN2 ...] [--x steps|uptime|epoch] [--at ...]")
+        return 2
+    }
+    let picked: Vec<u64> = Vec.new()
+    let hashes: Vec<str> = Vec.new()
+    for i in 0..run_specs.len() {
+        let rr = resolve_run_one(runs, run_specs[i])
+        let .Ok(ri) = rr else {
+            let .Err(msg) = rr else { return 1 }
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+        picked.push(ri)
+        hashes.push(runs[ri].hash.clone())
+    }
+    let qpath = "/api/series?runs=${url_encode(std.text.join(hashes, ","))}&metric=${url_encode(metric)}&x=${url_encode(x_axis)}&buckets=$buckets"
+    let .Some(resp) = http_get(port, qpath, token) else {
+        std.sys.Stdio.eprintln("Failed querying $qpath")
+        return 1
+    }
+    let dec = decode_pfs1_checked(resp.body.view_of())
+    let .Ok(decoded) = dec else {
+        let .Err(e) = dec else { return 1 }
+        std.sys.Stdio.eprintln(e)
+        return 1
+    }
+
+    let at_toks: Vec<str> = Vec.new()
+    let at_vals: Vec<f64> = Vec.new()
+    if !at_raw.is_empty() {
+        let parts = at_raw.split(",")
+        for i in 0..parts.len() {
+            let t = parts[i].trim()
+            if t.is_empty() { continue }
+            let pv = parse_at_value(t, x_axis)
+            let .Ok(v) = pv else {
+                let .Err(e) = pv else { return 2 }
+                std.sys.Stdio.eprintln(e)
+                return 2
+            }
+            at_toks.push(t)
+            at_vals.push(v)
+        }
+    }
+
+    if as_json {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"metric\":")
+        push_json_str(mut out, metric)
+        out.push_str(",\"x_axis\":")
+        push_json_str(mut out, x_axis)
+        out.push_str(",\"pfs1_schema\":[\"x\",\"min\",\"max\",\"mean\"],\"runs\":[")
+        for i in 0..picked.len() {
+            if i > 0 { out.push_byte(44) }
+            let r = runs[picked[i]]
+            let pts = decoded.lookup(r.hash) ?? Vec.new()
+            out.push_str("{\"run_hash\":")
+            push_json_str(mut out, r.hash)
+            out.push_str(",\"run_id\":")
+            push_json_str(mut out, r.run_id)
+            out.push_str(",\"env\":")
+            push_json_str(mut out, r.env)
+            if !pts.is_empty() {
+                let lp = pts[pts.len() - 1]
+                out.push_str(",\"latest\":{\"x\":${fmt_fixed(lp.x, 3)},\"min\":${fmt_fixed(lp.lo, 4)},\"mean\":${fmt_fixed(lp.mean, 4)},\"max\":${fmt_fixed(lp.hi, 4)}}")
+            } else {
+                out.push_str(",\"latest\":null")
+            }
+            if !at_toks.is_empty() {
+                out.push_str(",\"at\":{")
+                for ti in 0..at_toks.len() {
+                    if ti > 0 { out.push_byte(44) }
+                    push_json_str(mut out, at_toks[ti])
+                    out.push_byte(58)
+                    if nearest_pfs_point(pts, at_vals[ti], x_axis, buckets) is .Some(pt) {
+                        out.push_str("{\"x\":${fmt_fixed(pt.x, 3)},\"min\":${fmt_fixed(pt.lo, 4)},\"mean\":${fmt_fixed(pt.mean, 4)},\"max\":${fmt_fixed(pt.hi, 4)}}")
+                    } else {
+                        out.push_str("null")
+                    }
+                }
+                out.push_byte(125)
+            } else {
+                out.push_str(",\"points\":[")
+                for pi in 0..pts.len() {
+                    if pi > 0 { out.push_byte(44) }
+                    let pt = pts[pi]
+                    out.push_str("{\"x\":${fmt_fixed(pt.x, 3)},\"min\":${fmt_fixed(pt.lo, 4)},\"mean\":${fmt_fixed(pt.mean, 4)},\"max\":${fmt_fixed(pt.hi, 4)}}")
+                }
+                out.push_byte(93)
+            }
+            out.push_byte(125)
+        }
+        out.push_str("]}")
+        let raw = out.to_str() catch { std.Malformed { .. } => "{}" }
+        let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+        let _ = try std.sys.Stdio.write_out("$pretty\n")
+        return 0
+    }
+
+    let _ = try std.sys.Stdio.write_out("# metric=$metric  x=$x_axis  (columns: mean [min..max]; PFS1 invariant min<=mean<=max verified)\n")
+    if !at_toks.is_empty() {
+        let hdr = std.bytes.Bytes.new()
+        hdr.push_str(pad_left(x_axis, 8))
+        for i in 0..picked.len() {
+            hdr.push_str(" | ${pad_left(trunc_str(runs[picked[i]].run_id, 24), 24)}")
+        }
+        let h_s = hdr.to_str() catch { std.Malformed { .. } => "" }
+        let _ = try std.sys.Stdio.write_out("$h_s\n")
+        let sep = std.bytes.Bytes.with_capacity(h_s.len())
+        for _ in 0..h_s.len() { sep.push_byte(45) }
+        let _ = try std.sys.Stdio.write_out("${sep.to_str() catch { std.Malformed { .. } => "" }}\n")
+        for ti in 0..at_toks.len() {
+            let line = std.bytes.Bytes.new()
+            line.push_str(pad_left(at_toks[ti], 8))
+            for i in 0..picked.len() {
+                let pts = decoded.lookup(runs[picked[i]].hash) ?? Vec.new()
+                if nearest_pfs_point(pts, at_vals[ti], x_axis, buckets) is .Some(pt) {
+                    let cell = "${pad_left(fmt_fixed(pt.mean, 2), 7)} [${fmt_fixed(pt.lo, 1)}..${fmt_fixed(pt.hi, 1)}]"
+                    line.push_str(" | ${pad_left(cell, 24)}")
+                } else {
+                    line.push_str(" | ${pad_left("-", 24)}")
+                }
+            }
+            let _ = try std.sys.Stdio.write_out("${line.to_str() catch { std.Malformed { .. } => "" }}\n")
+        }
+    } else if show_all || picked.len() == 1 {
+        for i in 0..picked.len() {
+            let r = runs[picked[i]]
+            let pts = decoded.lookup(r.hash) ?? Vec.new()
+            let _ = try std.sys.Stdio.write_out("\n== ${r.run_id} (${trunc_str(r.hash, 8)}, n=${pts.len()}) ==\n")
+            let _ = try std.sys.Stdio.write_out("${pad_left(x_axis, 9)}  ${pad_left("mean", 9)}  ${pad_left("min", 9)}  ${pad_left("max", 9)}\n")
+            let step: u64 = if show_all || pts.len() <= 16 { 1 } else {
+                let s = pts.len() / 12
+                if s < 1 { 1 } else { s }
+            }
+            let idx: u64 = 0
+            while idx < pts.len() {
+                let pt = pts[idx]
+                let _ = try std.sys.Stdio.write_out("${pad_left(fmt_x_axis(pt.x, x_axis), 9)}  ${pad_left(fmt_fixed(pt.mean, 3), 9)}  ${pad_left(fmt_fixed(pt.lo, 3), 9)}  ${pad_left(fmt_fixed(pt.hi, 3), 9)}\n")
+                if idx + step >= pts.len() && idx + 1 < pts.len() {
+                    let lp = pts[pts.len() - 1]
+                    let _ = try std.sys.Stdio.write_out("${pad_left(fmt_x_axis(lp.x, x_axis), 9)}  ${pad_left(fmt_fixed(lp.mean, 3), 9)}  ${pad_left(fmt_fixed(lp.lo, 3), 9)}  ${pad_left(fmt_fixed(lp.hi, 3), 9)}\n")
+                    break
+                }
+                idx += step
+            }
+        }
+    } else {
+        let _ = try std.sys.Stdio.write_out("${pad_right("run_id", 28)}  ${pad_left("latest_x", 9)}  ${pad_left("mean", 9)}  ${pad_left("min", 9)}  ${pad_left("max", 9)}  ${pad_left("peak_mean", 9)}\n")
+        for i in 0..picked.len() {
+            let r = runs[picked[i]]
+            let pts = decoded.lookup(r.hash) ?? Vec.new()
+            if pts.is_empty() {
+                let _ = try std.sys.Stdio.write_out("${pad_right(trunc_str(r.run_id, 28), 28)}  ${pad_left("-", 9)}  ${pad_left("-", 9)}  ${pad_left("-", 9)}  ${pad_left("-", 9)}  ${pad_left("-", 9)}\n")
+                continue
+            }
+            let last = pts[pts.len() - 1]
+            let peak = pts[0].mean
+            for j in 1..pts.len() {
+                if pts[j].mean > peak { peak = pts[j].mean }
+            }
+            let _ = try std.sys.Stdio.write_out("${pad_right(trunc_str(r.run_id, 28), 28)}  ${pad_left(fmt_x_axis(last.x, x_axis), 9)}  ${pad_left(fmt_fixed(last.mean, 3), 9)}  ${pad_left(fmt_fixed(last.lo, 3), 9)}  ${pad_left(fmt_fixed(last.hi, 3), 9)}  ${pad_left(fmt_fixed(peak, 3), 9)}\n")
+        }
+    }
+    0
+}
+
+// ---- `puffertel config` ----
+
+priv fn strip_quotes(v: str) -> str {
+    let s = v.trim()
+    if s.len() >= 2 {
+        let a = s.byte(0)
+        let b = s.byte(s.len() - 1)
+        if (a == 39 && b == 39) || (a == 34 && b == 34) {
+            return s[1..s.len() - 1].clone()
+        }
+    }
+    s
+}
+
+priv fn strip_inline_comment(v: str) -> str {
+    let s = v.trim()
+    if s.is_empty() { return s }
+    let first = s.byte(0)
+    if first == 39 || first == 34 {
+        return strip_quotes(s)
+    }
+    let n = s.len()
+    for i in 1..n {
+        let b = s.byte(i)
+        let prev = s.byte(i - 1)
+        if (b == 35 || b == 59) && (prev == 32 || prev == 9) {
+            return s[0..i].trim()
+        }
+    }
+    s
+}
+
+pub fn parse_ini_text(text: str) -> Map<str, str> {
+    let cfg: Map<str, str> = Map.new()
+    let sec = ""
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("#") || ln.starts_with(";") { continue }
+        if ln.starts_with("[") && ln.ends_with("]") && ln.len() >= 2 {
+            sec = ln[1..ln.len() - 1].trim()
+            continue
+        }
+        if !sec.is_empty() {
+            if (try ln.find("=")) is .Ok(eq) {
+                let k = ln[0..eq].trim()
+                let v = strip_inline_comment(ln[eq + 1..ln.len()])
+                cfg.insert("$sec.$k", v)
+            }
+        }
+    }
+    cfg
+}
+
+priv fn split_cfg_key(fk: str) -> Option<(str, str)> {
+    let first = fk.find(".") catch { NotFound => return .None }
+    if fk.starts_with("sweep.") {
+        // rsplit last '.'
+        let last = first
+        for i in (first + 1)..fk.len() {
+            if fk.byte(i) == 46 { last = i }
+        }
+        return .Some((fk[0..last].clone(), fk[last + 1..fk.len()].clone()))
+    }
+    .Some((fk[0..first].clone(), fk[first + 1..fk.len()].clone()))
+}
+
+priv fn norm_cfg_val(v: str) -> str {
+    let s = strip_quotes(v)
+    if (try std.num.parse_f64(s)) is .Ok(fv) {
+        if std.f64.is_finite(fv) {
+            let iv = fv.to_i64()
+            if iv.to_f64() == fv && !s.contains(".") && !s.contains("e") && !s.contains("E") {
+                return "$iv"
+            }
+            return fmt_fixed(fv, 8)
+        }
+    }
+    s
+}
+
+priv fn fmt_ini_val(v: str) -> str {
+    if v.is_empty() { return "''" }
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            return "'$v'"
+        }
+    }
+    v.clone()
+}
+
+priv fn resolve_cfg_source(port: u16, token: str, spec: str) -> Result<(Map<str, str>, str), str> needs { std.sys.Fs, std.sys.Net } {
+    if (try std.sys.Fs.stat(spec)) is .Ok(st) {
+        if st.kind == .File {
+            let txt = std.sys.Fs.read_text(spec) catch {
+                std.sys.IoError { .. } => return .Err("Cannot read $spec"),
+                std.Malformed { .. } => return .Err("Invalid UTF-8 in $spec"),
+            }
+            let abs = std.sys.Fs.resolve(spec) catch { std.sys.IoError { .. } => spec.clone() }
+            return .Ok((parse_ini_text(txt), "file:$abs"))
+        }
+    }
+    let runs_res = fetch_runs_meta(port, token)
+    let .Ok(runs) = runs_res else {
+        let .Err(e) = runs_res else { return .Err("Cannot reach hub") }
+        return .Err("puffertel config: $e")
+    }
+    let rr = resolve_run_one(runs, spec)
+    let .Ok(ri) = rr else {
+        let .Err(e) = rr else { return .Err("Run not found") }
+        return .Err("puffertel config: $e")
+    }
+    let r = runs[ri]
+    if r.cfg.is_empty() {
+        return .Err("puffertel config: run '${r.run_id}' (${trunc_str(r.hash, 8)}) has empty cfg in Observatory")
+    }
+    .Ok((r.cfg.clone(), "run:${r.run_id} (${trunc_str(r.hash, 8)})"))
+}
+
+priv fn is_transient_cfg_key(k: str) -> bool {
+    k == "base.result_fd" || k == "base.gpu_offset"
+}
+
+pub fn cli_config(port: u16, token: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        let _ = try std.sys.Stdio.write_out(
+            "Usage:\n  puffertel config show <run_or_ini> [--section SEC] [--json]\n  puffertel config diff <parent_run_or_ini> <child_run_or_ini> [--include-sweep]\n  puffertel config derive <parent_run_or_ini> <out.ini> [--run-id ID] [--set sec.key=val ...] [--unset sec.key ...] [--keep-sweep] [--default-ini PATH] [--allow-new]\n"
+        )
+        return 0
+    }
+    let sub = args[0]
+    if sub == "show" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: puffertel config show <run_or_ini> [--section SEC] [--json]")
+            return 2
+        }
+        let sec_f = opt_val(args, "--section", "")
+        let as_json = flag_present(args, "--json")
+        let res = resolve_cfg_source(port, token, args[1])
+        let .Ok((cfg, lbl)) = res else {
+            let .Err(e) = res else { return 1 }
+            std.sys.Stdio.eprintln(e)
+            return 1
+        }
+        let keys: Vec<str> = Vec.new()
+        let ks = cfg.keys_view()
+        for i in 0..ks.len() {
+            let k = ks[i]
+            if !sec_f.is_empty() {
+                if split_cfg_key(k) is .Some((sec, _)) {
+                    if sec != sec_f { continue }
+                } else {
+                    continue
+                }
+            }
+            keys.push(k.clone())
+        }
+        keys.sort()
+        if as_json {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"source\":")
+            push_json_str(mut out, lbl)
+            out.push_str(",\"cfg\":{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(44) }
+                push_json_str(mut out, keys[i])
+                out.push_byte(58)
+                push_json_str(mut out, cfg.lookup(keys[i]) ?? "")
+            }
+            out.push_str("}}")
+            let raw = out.to_str() catch { std.Malformed { .. } => "{}" }
+            let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+            let _ = try std.sys.Stdio.write_out("$pretty\n")
+        } else {
+            let _ = try std.sys.Stdio.write_out("# source: $lbl (${keys.len()} keys)\n")
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let _ = try std.sys.Stdio.write_out("$k = ${cfg.lookup(k) ?? ""}\n")
+            }
+        }
+        return 0
+    }
+    if sub == "diff" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("Usage: puffertel config diff <parent_run_or_ini> <child_run_or_ini> [--include-sweep]")
+            return 2
+        }
+        let inc_sweep = flag_present(args, "--include-sweep")
+        let ra = resolve_cfg_source(port, token, args[1])
+        let .Ok((ca, la)) = ra else {
+            let .Err(e) = ra else { return 1 }
+            std.sys.Stdio.eprintln(e)
+            return 1
+        }
+        let rb = resolve_cfg_source(port, token, args[2])
+        let .Ok((cb, lb)) = rb else {
+            let .Err(e) = rb else { return 1 }
+            std.sys.Stdio.eprintln(e)
+            return 1
+        }
+        let kset: Set<str> = Set.new()
+        let aks = ca.keys_view()
+        for i in 0..aks.len() { let _ = kset.insert(aks[i].clone()) }
+        let bks = cb.keys_view()
+        for i in 0..bks.len() { let _ = kset.insert(bks[i].clone()) }
+        let keys: Vec<str> = Vec.new()
+        let all_k = kset.items_view()
+        for i in 0..all_k.len() { keys.push(all_k[i].clone()) }
+        keys.sort()
+
+        let diffs: Vec<(str, str, str)> = Vec.new()
+        let same: u64 = 0
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if is_transient_cfg_key(k) { continue }
+            if !inc_sweep && k.starts_with("sweep.") { continue }
+            let va = ca.lookup(k)
+            let vb = cb.lookup(k)
+            let has_a = va.is_some()
+            let has_b = vb.is_some()
+            if has_a && has_b {
+                let a_s = va ?? ""
+                let b_s = vb ?? ""
+                if norm_cfg_val(a_s) != norm_cfg_val(b_s) {
+                    diffs.push((k.clone(), a_s.clone(), b_s.clone()))
+                } else {
+                    same += 1
+                }
+            } else {
+                diffs.push((k.clone(), (va ?? "<MISSING>").clone(), (vb ?? "<MISSING>").clone()))
+            }
+        }
+        let _ = try std.sys.Stdio.write_out("# diff: $la  -->  $lb\n")
+        let _ = try std.sys.Stdio.write_out("# identical=$same  changed_or_missing=${diffs.len()}\n")
+        if diffs.is_empty() {
+            let _ = try std.sys.Stdio.write_out("  (zero differences)\n")
+        } else {
+            let max_w: u64 = 3
+            for i in 0..diffs.len() {
+                let (k, _, _) = diffs[i]
+                if k.len() > max_w { max_w = k.len() }
+            }
+            let _ = try std.sys.Stdio.write_out("  ${pad_right("KEY", max_w)}  ${pad_right("PARENT", 26)}  CHILD\n")
+            for i in 0..diffs.len() {
+                let (k, va, vb) = diffs[i]
+                let _ = try std.sys.Stdio.write_out("  ${pad_right(k, max_w)}  ${pad_right(va, 26)}  $vb\n")
+            }
+        }
+        return 0
+    }
+    if sub == "derive" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("Usage: puffertel config derive <parent_run_or_ini> <out.ini> [--run-id ID] [--set sec.key=val ...] [--unset sec.key ...]")
+            return 2
+        }
+        let src = args[1]
+        let out_path = args[2]
+        let keep_sweep = flag_present(args, "--keep-sweep")
+        let allow_new = flag_present(args, "--allow-new")
+        let run_id = opt_val(args, "--run-id", "")
+        let default_ini = opt_val(args, "--default-ini", "")
+        let sets: Vec<(str, str)> = Vec.new()
+        let unsets: Vec<str> = Vec.new()
+        let ai: u64 = 3
+        while ai < args.len() {
+            let tok = args[ai]
+            if tok == "--set" && ai + 1 < args.len() {
+                let kv = args[ai + 1]
+                let eq = kv.find("=") catch {
+                    NotFound => {
+                        std.sys.Stdio.eprintln("--set expects section.key=val, got '$kv'")
+                        return 2
+                    }
+                }
+                sets.push((kv[0..eq].trim(), kv[eq + 1..kv.len()].trim()))
+                ai += 2
+            } else if tok == "--unset" && ai + 1 < args.len() {
+                unsets.push(args[ai + 1].trim())
+                ai += 2
+            } else if tok == "--run-id" || tok == "--default-ini" {
+                ai += 2
+            } else if tok == "--keep-sweep" || tok == "--allow-new" {
+                ai += 1
+            } else {
+                std.sys.Stdio.eprintln("Unknown arg: $tok")
+                return 2
+            }
+        }
+        let res = resolve_cfg_source(port, token, src)
+        let .Ok((parent_cfg, lbl)) = res else {
+            let .Err(e) = res else { return 1 }
+            std.sys.Stdio.eprintln(e)
+            return 1
+        }
+        let known: Set<str> = Set.new()
+        let pks = parent_cfg.keys_view()
+        for i in 0..pks.len() { let _ = known.insert(pks[i].clone()) }
+        let def_path = if !default_ini.is_empty() {
+            default_ini
+        } else if (try std.path.parent(out_path)) is .Ok(par) {
+            "$par/default.ini"
+        } else {
+            "default.ini"
+        }
+        let dtxt: Option<str> = try std.sys.Fs.read_text(def_path)
+        if dtxt is .Some(dt) {
+            let dcfg = parse_ini_text(dt)
+            let dks = dcfg.keys_view()
+            for i in 0..dks.len() { let _ = known.insert(dks[i].clone()) }
+        }
+        let child: Map<str, str> = Map.new()
+        for i in 0..pks.len() {
+            let k = pks[i]
+            if is_transient_cfg_key(k) { continue }
+            if !keep_sweep && k.starts_with("sweep.") { continue }
+            child.insert(k.clone(), parent_cfg.lookup(k) ?? "")
+        }
+        if !run_id.is_empty() {
+            sets.push(("base.run_id", run_id))
+        }
+        let changes: Vec<(str, str, str)> = Vec.new()
+        for i in 0..sets.len() {
+            let (k, v) = sets[i]
+            if split_cfg_key(k).is_none() {
+                std.sys.Stdio.eprintln("puffertel config: key '$k' must be section.key")
+                return 2
+            }
+            if !allow_new && !known.contains(k) {
+                std.sys.Stdio.eprintln("puffertel config derive: UNKNOWN KEY '$k' (not in parent or $def_path). Check spelling or pass --allow-new.")
+                return 1
+            }
+            let old = child.lookup(k) ?? "<NEW>"
+            child.insert(k.clone(), v.clone())
+            if old == "<NEW>" || norm_cfg_val(old) != norm_cfg_val(v) {
+                changes.push((k.clone(), old, v.clone()))
+            }
+        }
+        for i in 0..unsets.len() {
+            let k = unsets[i]
+            if child.remove(k) is .Some(old) {
+                changes.push((k.clone(), old, "<REMOVED>"))
+            }
+        }
+
+        // Canonical section ordering
+        let sec_order: Vec<str> = ["base", "vec", "selfplay", "env", "policy", "train"]
+        let sec_set: Set<str> = Set.new()
+        let cks = child.keys_view()
+        for i in 0..cks.len() {
+            if split_cfg_key(cks[i]) is .Some((sec, _)) {
+                let _ = sec_set.insert(sec)
+            }
+        }
+        let secs: Vec<str> = Vec.new()
+        for i in 0..sec_order.len() {
+            if sec_set.contains(sec_order[i]) { secs.push(sec_order[i].clone()) }
+        }
+        let extra_secs: Vec<str> = Vec.new()
+        let all_s = sec_set.items_view()
+        for i in 0..all_s.len() {
+            if !sec_order.contains(all_s[i]) { extra_secs.push(all_s[i].clone()) }
+        }
+        extra_secs.sort()
+        for i in 0..extra_secs.len() { secs.push(extra_secs[i].clone()) }
+
+        let ini = std.bytes.Bytes.new()
+        ini.push_str("# Derived deterministically via `puffertel config derive`\n")
+        ini.push_str("# derived_from: $lbl\n")
+        if !changes.is_empty() {
+            ini.push_str("# overrides: ")
+            for i in 0..changes.len() {
+                if i > 0 { ini.push_str(", ") }
+                let (k, _, nv) = changes[i]
+                ini.push_str("$k=$nv")
+            }
+            ini.push_byte(10)
+        }
+        for si in 0..secs.len() {
+            let sec = secs[si]
+            ini.push_str("\n[$sec]\n")
+            let skeys: Vec<(str, str)> = Vec.new()
+            for ki in 0..cks.len() {
+                let fk = cks[ki]
+                if split_cfg_key(fk) is .Some((s_name, k_name)) {
+                    if s_name == sec {
+                        skeys.push((k_name, child.lookup(fk) ?? ""))
+                    }
+                }
+            }
+            for ki in 0..skeys.len() {
+                let (k, v) = skeys[ki]
+                ini.push_str("$k = ${fmt_ini_val(v)}\n")
+            }
+        }
+        if (try std.path.parent(out_path)) is .Ok(par) {
+            let _ = try std.sys.Fs.make_dir_all(par)
+        }
+        if (try std.sys.Fs.write(out_path, std.bytes.Bytes.into_vec(move ini))) is .Err(_) {
+            std.sys.Stdio.eprintln("Failed writing $out_path")
+            return 1
+        }
+        let _ = try std.sys.Stdio.write_out("Wrote $out_path\n  parent:  $lbl\n  keys:    ${child.len()}\n  changed: ${changes.len()}\n")
+        for i in 0..changes.len() {
+            let (k, old, nv) = changes[i]
+            let _ = try std.sys.Stdio.write_out("    $k : $old  ->  $nv\n")
+        }
+        return 0
+    }
+    std.sys.Stdio.eprintln("Unknown config subcommand: $sub")
+    2
+}
+
+// ---- `puffertel export` ----
+
+priv fn mermaid_safe_id(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        out.push_byte(if ok { b } else { 95 })
+    }
+    out.to_str() catch { std.Malformed { .. } => "node" }
+}
+
+priv fn push_csv_cell(mut out: std.bytes.Bytes, s: str) {
+    let needs_q = s.contains(",") || s.contains("\"") || s.contains("\n")
+    if !needs_q {
+        out.push_str(s)
+        return
+    }
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 { out.push_byte(34) }
+        out.push_byte(b)
+    }
+    out.push_byte(34)
+}
+
+pub fn cli_export(port: u16, token: str, data_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let env_f = opt_val(args, "--env", "")
+    let out_arg = opt_val(args, "--out", "")
+    let ts_ns = std.time.wall_ns()
+    let dt = std.time.utc(std.time.Timestamp { ns: ts_ns })
+    let ts_tag = std.time.format_civil(dt, "%Y%m%d_%H%M%S")
+    let env_tag = if env_f.is_empty() { "all" } else { env_f.clone() }
+    let out_dir = if out_arg.is_empty() { "observatory_export_${env_tag}_${ts_tag}" } else { out_arg }
+    if (try std.sys.Fs.make_dir_all(out_dir)) is .Err(_) {
+        std.sys.Stdio.eprintln("Failed creating export dir $out_dir")
+        return 1
+    }
+    let runs_res = fetch_runs_meta(port, token)
+    let .Ok(all_runs) = runs_res else {
+        let .Err(e) = runs_res else { return 1 }
+        std.sys.Stdio.eprintln(e)
+        return 1
+    }
+    let all_exps = load_experiments("$data_dir/experiments.json")
+    let runs: Vec<RunMeta> = Vec.new()
+    for i in 0..all_runs.len() {
+        if env_f.is_empty() || all_runs[i].env == env_f { runs.push(all_runs[i].clone()) }
+    }
+    let exps: Vec<ExpRec> = Vec.new()
+    for i in 0..all_exps.len() {
+        if env_f.is_empty() || all_exps[i].env == env_f { exps.push(all_exps[i].clone()) }
+    }
+
+    let _ = save_experiments("$out_dir/experiments.json", exps)
+
+    // runs_summary.csv
+    let csv = std.bytes.Bytes.new()
+    csv.push_str("run_hash,run_id,env,box,status,latest_steps,latest_uptime,latest_score,latest_sps,load_model_path\n")
+    let rep_keys: Set<str> = Set.new()
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let _ = rep_keys.insert(r.run_id.clone())
+        let _ = rep_keys.insert(r.hash.clone())
+        let _ = rep_keys.insert(trunc_str(r.hash, 8))
+        push_csv_cell(mut csv, r.hash)
+        csv.push_byte(44)
+        push_csv_cell(mut csv, r.run_id)
+        csv.push_byte(44)
+        push_csv_cell(mut csv, r.env)
+        csv.push_byte(44)
+        push_csv_cell(mut csv, r.box_name)
+        csv.push_byte(44)
+        push_csv_cell(mut csv, r.status)
+        csv.push_str(",${r.latest_steps},${fmt_fixed(r.latest_uptime, 1)},")
+        if r.latest_score is .Some(sc) { csv.push_str(fmt_fixed(sc, 4)) }
+        csv.push_byte(44)
+        if r.latest_sps is .Some(sp) { csv.push_str(fmt_fixed(sp, 2)) }
+        csv.push_byte(44)
+        push_csv_cell(mut csv, r.cfg.lookup("base.load_model_path") ?? "")
+        csv.push_byte(10)
+    }
+    let _ = try std.sys.Fs.write("$out_dir/runs_summary.csv", std.bytes.Bytes.into_vec(move csv))
+
+    // Copy attached autopsy reports
+    let rep_src = "$data_dir/reports"
+    let rep_out = "$out_dir/reports"
+    let copied_reps: u64 = 0
+    if (try std.sys.Fs.list(rep_src)) is .Ok(entries) {
+        for i in 0..entries.len() {
+            let fn_name = entries[i].name
+            if entries[i].kind != .File { continue }
+            let stem = if (try fn_name.find(".")) is .Ok(dot) { fn_name[0..dot].clone() } else { fn_name.clone() }
+            if env_f.is_empty() || rep_keys.contains(stem) {
+                let _ = try std.sys.Fs.make_dir_all(rep_out)
+                if (try std.sys.Fs.copy_file("$rep_src/$fn_name", "$rep_out/$fn_name")) is .Ok(_) {
+                    copied_reps += 1
+                }
+            }
+        }
+    }
+
+    // Generate README.md with Mermaid DAG + Top Runs
+    let md = std.bytes.Bytes.new()
+    let env_hdr = if env_f.is_empty() { "all envs" } else { env_f.clone() }
+    md.push_str("# Observatory Research Bundle ($env_hdr)\n\n")
+    md.push_str("Exported: `${std.time.format_civil(dt, "%Y-%m-%d %H:%M:%S")} UTC` · Runs: **${runs.len()}** · Experiments: **${exps.len()}** · Reports: **$copied_reps**\n\n")
+    if !exps.is_empty() {
+        md.push_str("## Experiment DAG\n\n```mermaid\nflowchart LR\n")
+        let ids: Set<str> = Set.new()
+        for i in 0..exps.len() { let _ = ids.insert(exps[i].id.clone()) }
+        for i in 0..exps.len() {
+            let e = exps[i]
+            let safe = mermaid_safe_id(e.id)
+            let lbl = (if e.title.is_empty() { e.id } else { e.title }).replace("\"", "'")
+            md.push_str("  $safe[\"$lbl (${e.status})\"]\n")
+        }
+        for i in 0..exps.len() {
+            let e = exps[i]
+            if ids.contains(e.parent) {
+                let sp = mermaid_safe_id(e.parent)
+                let sc = mermaid_safe_id(e.id)
+                let diff_s = format_kv_inline(e.diff, ", ")
+                if !diff_s.is_empty() {
+                    md.push_str("  $sp -->|\"$diff_s\"| $sc\n")
+                } else {
+                    md.push_str("  $sp --> $sc\n")
+                }
+            }
+        }
+        md.push_str("```\n\n")
+    }
+    let scored: Vec<u64> = Vec.new()
+    for i in 0..runs.len() {
+        if runs[i].latest_score.is_some() { scored.push(i) }
+    }
+    scored.sort_by { a, b =>
+        let sa = runs[a].latest_score ?? std.f64.NEG_INFINITY
+        let sb = runs[b].latest_score ?? std.f64.NEG_INFINITY
+        if sb < sa { .Less } else if sb > sa { .Greater } else { .Equal }
+    }
+    if !scored.is_empty() {
+        md.push_str("## Top Runs\n\n| Run ID | Env | Status | Score | Steps | Uptime (s) |\n|---|---|---|---:|---:|---:|\n")
+        let lim = if scored.len() < 20 { scored.len() } else { 20 }
+        for i in 0..lim {
+            let r = runs[scored[i]]
+            let sc = fmt_fixed(r.latest_score ?? 0.0, 2)
+            md.push_str("| `${r.run_id}` | ${r.env} | ${r.status} | $sc | ${r.latest_steps} | ${fmt_fixed(r.latest_uptime, 0)} |\n")
+        }
+        md.push_byte(10)
+    }
+    let _ = try std.sys.Fs.write("$out_dir/README.md", std.bytes.Bytes.into_vec(move md))
+    let _ = try std.sys.Stdio.write_out("Exported bundle -> $out_dir\n  README.md, experiments.json (${exps.len()} nodes), runs_summary.csv (${runs.len()} runs), $copied_reps report(s)\n")
+    0
+}
+
+test "ini parser and baseline json patcher work cleanly" {
+    let ini = "[base]\nrun_id = 'test_run'\n# comment\n[train]\nlearning_rate = 3e-4 # inline\ngamma = 0.999\n"
+    let m = parse_ini_text(ini)
+    assert (m.lookup("base.run_id") ?? "") == "test_run"
+    assert (m.lookup("train.learning_rate") ?? "") == "3e-4"
+    assert (m.lookup("train.gamma") ?? "") == "0.999"
+
+    let p1 = patch_json_baseline("{\"schemaVersion\":2,\"name\":\"Craftax\"}", .Some("abc123"))
+    assert p1.is_ok()
+    let .Ok(s1) = p1 else { return }
+    assert s1.contains("\"baseline\":\"abc123\"")
+    let p2 = patch_json_baseline(s1, .None)
+    assert p2.is_ok()
+    let .Ok(s2) = p2 else { return }
+    assert !s2.contains("baseline")
+}
