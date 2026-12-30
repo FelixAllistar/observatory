@@ -273,10 +273,10 @@ priv fn probe_start_frame(path: str, size: u64, opts: Vec<str>) -> Option<Vec<u8
 
 priv fn prepare_pull(path: str, size: u64, opts: Vec<str>, saved: str) -> Option<(u64,str,Vec<u8>)> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let fields = saved.split(":")
-    if fields.is_empty() || fields.len() > 2 || size == 0 { return .None }
+    if fields.is_empty() || fields.len() > 4 || size == 0 { return .None }
     let off = std.num.parse_u64(fields[0]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
-    let old = if fields.len() == 2 { fields[1].clone() } else { "" }
-    if fields.len() == 2 && old.len() != 64 { return .None }
+    let old = if fields.len() >= 2 { fields[1].clone() } else { "" }
+    if fields.len() >= 2 && old.len() != 64 { return .None }
     let .Some(probe) = probe_start_frame(path, size, opts) else { return .None }
     let b = std.bytes.Bytes.new()
     loop {
@@ -305,12 +305,12 @@ priv fn prepare_pull(path: str, size: u64, opts: Vec<str>, saved: str) -> Option
     }
 }
 
-priv fn inventory(dir: str, opts: Vec<str>) -> Option<Vec<(u64,str,str)>> needs { std.sys.Process, std.sys.Fs } {
-    let items: Vec<(u64,str,str)> = Vec.new()
+priv fn inventory(dir: str, opts: Vec<str>) -> Option<Vec<(u64,u64,str,str)>> needs { std.sys.Process, std.sys.Fs } {
+    let items: Vec<(u64,u64,str,str)> = Vec.new()
     if opts.is_empty() {
         let local_items: Vec<(u64, str)> = Vec.new()
         walk_puf_files(dir, mut local_items)
-        for (sz, p) in local_items { items.push((sz, "$sz", p.clone())) }
+        for (sz, p) in local_items { items.push((sz, 0, "$sz", p.clone())) }
         return .Some(items)
     }
     let args = opts.clone()
@@ -327,8 +327,19 @@ priv fn inventory(dir: str, opts: Vec<str>) -> Option<Vec<(u64,str,str)>> needs 
         let parts = ln.split("\t")
         if parts.len() != 4 || !decimal_digits(parts[0]) || !decimal_digits(parts[1]) || !decimal_digits(parts[2]) || !safe_remote_path(parts[3]) || !parts[3].starts_with("$dir/") || !parts[3].ends_with(".puf") { return .None }
         let size = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
-        let sig = "${parts[0]}:${parts[1]}:${parts[2]}"
-        items.push((size, sig, parts[3].clone()))
+        let mtime = std.num.parse_u64(parts[2]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        let sig = "${parts[1]}:${parts[2]}"
+        items.push((size, mtime, sig, parts[3].clone()))
+    }
+    // Sort newest-modified files first so active & newly-started sweep trials always pull immediately!
+    items.sort_by { a, b =>
+        let (_, ma, _, pa) = a
+        let (_, mb, _, pb) = b
+        if ma > mb { .Less }
+        else if ma < mb { .Greater }
+        else if pa > pb { .Less }
+        else if pa < pb { .Greater }
+        else { .Equal }
     }
     .Some(items)
 }
@@ -341,30 +352,36 @@ priv fn run_agent(url: str, token: str, box_name: str, dir: str, opts: Vec<str>,
     let synced_sig: Map<str, str> = Map.new()
     while true {
         if inventory(dir,opts) is .Some(items) {
-            for (size, sig, path) in items {
+            for (size, _, sig, path) in items {
                 let key = "$ident:$path"
                 let saved = pos.lookup(key) ?? (pos.lookup(path) ?? "0")
-                // Skip unchanged finished/idle files with ZERO SSH dd calls when size, inode, and mtime match!
-                if synced_sig.lookup(path) == .Some(sig.clone()) {
-                    let sfields = saved.split(":")
-                    if (sfields.len() == 1 || sfields.len() == 2) && sfields[0] == "$size" {
-                        continue
-                    }
+                let full_sig = "$size:$sig"
+                let sfields = saved.split(":")
+                // Skip unchanged files with ZERO SSH dd calls when size, inode, and mtime match
+                // (either persisted across restarts in 4-field offset or cached in memory)!
+                if sfields.len() == 4 && sfields[0] == "$size" && "${sfields[2]}:${sfields[3]}" == sig {
+                    continue
+                }
+                if synced_sig.lookup(path) == .Some(full_sig.clone()) && sfields.len() >= 1 && sfields[0] == "$size" {
+                    continue
                 }
                 let .Some((end, gen, data)) = prepare_pull(path,size,opts,saved) else {
-                    // File already caught up at current size/inode/mtime — cache its stat signature.
-                    let sfields = saved.split(":")
-                    if (sfields.len() == 1 || sfields.len() == 2) && sfields[0] == "$size" {
-                        synced_sig.insert(path.clone(), sig.clone())
+                    if sfields.len() >= 1 && sfields[0] == "$size" {
+                        synced_sig.insert(path.clone(), full_sig.clone())
+                        if sfields.len() == 2 && sig.contains(":") {
+                            pos.insert(key, "$size:${sfields[1]}:$sig")
+                            let _ = save_kv_file(offsets, pos)
+                        }
                     }
                     continue
                 }
                 let target = "$url/ingest/puf1?box=${url_encode(box_name)}&stream=${url_encode(path)}"
                 if post_puf_chunk(target,token,"$offsets.part",data.view_of()) == data.len() {
-                    pos.insert(key, "$end:$gen")
+                    let val = if sig.contains(":") { "$end:$gen:$sig" } else { "$end:$gen" }
+                    pos.insert(key, val)
                     if !save_kv_file(offsets,pos) { std.sys.Stdio.eprintln("Cannot persist offsets"); return }
                     if end == size {
-                        synced_sig.insert(path.clone(), sig.clone())
+                        synced_sig.insert(path.clone(), full_sig.clone())
                     }
                 }
             }
