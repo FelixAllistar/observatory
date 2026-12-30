@@ -257,14 +257,27 @@ priv fn agent_fetch(path: str, off: u64, limit: u64, opts: Vec<str>) -> FetchRes
     run_fetch(args,limit)
 }
 
+priv fn probe_start_frame(path: str, size: u64, opts: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
+    if size < 16 { return .None }
+    let first_lim = std.num.min(size, 16384)
+    let .Ok { bytes: probe } = agent_fetch(path, 0, first_lim, opts) else { return .None }
+    if probe.len() < 16 || probe[4] != 1 { return .None }
+    let need = 16 + read_u32_le(probe.view_of(), 8).to_u64()
+    if need > 262160 || need > size { return .None }
+    if probe.len() >= need {
+        return .Some(probe)
+    }
+    let .Ok { bytes: full_probe } = agent_fetch(path, 0, need, opts) else { return .None }
+    .Some(full_probe)
+}
+
 priv fn prepare_pull(path: str, size: u64, opts: Vec<str>, saved: str) -> Option<(u64,str,Vec<u8>)> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let fields = saved.split(":")
     if fields.is_empty() || fields.len() > 2 || size == 0 { return .None }
     let off = std.num.parse_u64(fields[0]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
     let old = if fields.len() == 2 { fields[1].clone() } else { "" }
     if fields.len() == 2 && old.len() != 64 { return .None }
-    let limit = std.num.min(size, 262160)
-    let .Ok { bytes: probe } = agent_fetch(path, 0, limit, opts) else { return .None }
+    let .Some(probe) = probe_start_frame(path, size, opts) else { return .None }
     let b = std.bytes.Bytes.new()
     loop {
         match pull_file_step(off, old, size, probe.view_of(), b.view_of()) {
@@ -279,9 +292,12 @@ priv fn prepare_pull(path: str, size: u64, opts: Vec<str>, saved: str) -> Option
                 }
             },
             .Send { start, used, start_digest } => {
-                let .Ok { bytes: check } = agent_fetch(path, 0, limit, opts) else { return .None }
-                if start_hash(check.view_of()) != .Some(start_digest.clone()) { return .None }
-                if start == 0 && start_hash(b.view_of()) != .Some(start_digest.clone()) { return .None }
+                if start == 0 {
+                    if start_hash(b.view_of()) != .Some(start_digest.clone()) { return .None }
+                } else {
+                    let .Some(check) = probe_start_frame(path, size, opts) else { return .None }
+                    if start_hash(check.view_of()) != .Some(start_digest.clone()) { return .None }
+                }
                 let data = std.bytes.Bytes.into_vec(move b)
                 return .Some((start+used, start_digest, data.slice(0, used)))
             },
@@ -289,11 +305,16 @@ priv fn prepare_pull(path: str, size: u64, opts: Vec<str>, saved: str) -> Option
     }
 }
 
-priv fn inventory(dir: str, opts: Vec<str>) -> Option<Vec<(u64,str)>> needs { std.sys.Process, std.sys.Fs } {
-    let items: Vec<(u64,str)> = Vec.new()
-    if opts.is_empty() { walk_puf_files(dir, mut items); return .Some(items) }
+priv fn inventory(dir: str, opts: Vec<str>) -> Option<Vec<(u64,str,str)>> needs { std.sys.Process, std.sys.Fs } {
+    let items: Vec<(u64,str,str)> = Vec.new()
+    if opts.is_empty() {
+        let local_items: Vec<(u64, str)> = Vec.new()
+        walk_puf_files(dir, mut local_items)
+        for (sz, p) in local_items { items.push((sz, "$sz", p.clone())) }
+        return .Some(items)
+    }
     let args = opts.clone()
-    args.push("find $dir -type f -name '*.puf' -printf '%s\\t%p\\n'")
+    args.push("find $dir -type f -name '*.puf' -printf '%s\\t%i\\t%Ts\\t%p\\n'")
     let bytes = match run_fetch(args,4194304) {
         .TransportErr { .. } => return .None,
         .Eof => return .Some(items),
@@ -304,9 +325,10 @@ priv fn inventory(dir: str, opts: Vec<str>) -> Option<Vec<(u64,str)>> needs { st
     for ln in txt.lines() {
         if ln.is_empty() { continue }
         let parts = ln.split("\t")
-        if parts.len() != 2 || !decimal_digits(parts[0]) || !safe_remote_path(parts[1]) || !parts[1].starts_with("$dir/") || !parts[1].ends_with(".puf") { return .None }
+        if parts.len() != 4 || !decimal_digits(parts[0]) || !decimal_digits(parts[1]) || !decimal_digits(parts[2]) || !safe_remote_path(parts[3]) || !parts[3].starts_with("$dir/") || !parts[3].ends_with(".puf") { return .None }
         let size = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
-        items.push((size,parts[1].clone()))
+        let sig = "${parts[0]}:${parts[1]}:${parts[2]}"
+        items.push((size, sig, parts[3].clone()))
     }
     .Some(items)
 }
@@ -316,19 +338,37 @@ priv fn run_agent(url: str, token: str, box_name: str, dir: str, opts: Vec<str>,
     let .Ok(txt) = try optional_text(offsets) else { std.sys.Stdio.eprintln("Offsets unreadable"); return }
     let .Some(pos) = parse_kv_file(txt ?? "") else { std.sys.Stdio.eprintln("Invalid offsets"); return }
     let ident = digest(std.bytes.of_str("$url|$dir|${std.text.join(opts, "|")}").view_of())
+    let synced_sig: Map<str, str> = Map.new()
     while true {
         if inventory(dir,opts) is .Some(items) {
-            for (size, path) in items {
+            for (size, sig, path) in items {
                 let key = "$ident:$path"
                 let saved = pos.lookup(key) ?? (pos.lookup(path) ?? "0")
-                let .Some((end, gen, data)) = prepare_pull(path,size,opts,saved) else { continue }
+                // Skip unchanged finished/idle files with ZERO SSH dd calls when size, inode, and mtime match!
+                if synced_sig.lookup(path) == .Some(sig.clone()) {
+                    let sfields = saved.split(":")
+                    if (sfields.len() == 1 || sfields.len() == 2) && sfields[0] == "$size" {
+                        continue
+                    }
+                }
+                let .Some((end, gen, data)) = prepare_pull(path,size,opts,saved) else {
+                    // File already caught up at current size/inode/mtime — cache its stat signature.
+                    let sfields = saved.split(":")
+                    if (sfields.len() == 1 || sfields.len() == 2) && sfields[0] == "$size" {
+                        synced_sig.insert(path.clone(), sig.clone())
+                    }
+                    continue
+                }
                 let target = "$url/ingest/puf1?box=${url_encode(box_name)}&stream=${url_encode(path)}"
                 if post_puf_chunk(target,token,"$offsets.part",data.view_of()) == data.len() {
                     pos.insert(key, "$end:$gen")
                     if !save_kv_file(offsets,pos) { std.sys.Stdio.eprintln("Cannot persist offsets"); return }
+                    if end == size {
+                        synced_sig.insert(path.clone(), sig.clone())
+                    }
                 }
             }
-        } else { std.sys.Stdio.eprintln("Could not read complete SSH inventory") }
+        } else { std.sys.Stdio.eprintln("[$box_name] Could not read complete SSH inventory") }
         std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
     }
 }
