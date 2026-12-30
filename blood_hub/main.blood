@@ -28,21 +28,22 @@ pub fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
     fallback.clone()
 }
 
-priv fn parse_kv_file(text: str) -> Map<str, str> {
+priv fn parse_kv_file(text: str) -> Option<Map<str,str>> {
     let m: Map<str, str> = Map.new()
     let lines = text.lines()
     for i in 0..lines.len() {
         let ln = lines[i].trim()
         if ln.is_empty() || ln.starts_with("#") { continue }
-        let eq = ln.find("=") catch { NotFound => continue }
+        let eq = ln.find("=") catch { NotFound => return .None }
         let k = url_decode(ln[0..eq].trim())
         let v = ln[eq + 1..ln.len()].trim()
+        if k.is_empty() || m.contains(k) || !no_controls(v) { return .None }
         m.insert(k, v)
     }
-    m
+    .Some(m)
 }
 
-priv fn save_kv_file(path: str, m: Map<str, str>) needs { std.sys.Fs } {
+priv fn save_kv_file(path: str, m: Map<str, str>) -> bool needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     let ks = m.keys_view()
     for i in 0..ks.len() {
@@ -54,16 +55,13 @@ priv fn save_kv_file(path: str, m: Map<str, str>) needs { std.sys.Fs } {
         out.push_str(v)
         out.push_byte(10)
     }
-    let tmp = "$path.new"
-    if (try std.sys.Fs.write(tmp, std.bytes.Bytes.into_vec(move out))) is .Ok(_) {
-        let _ = try std.sys.Fs.rename(tmp, path)
-    }
+    (try std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))).is_ok()
 }
 
 priv fn gen_token() -> str needs { std.sys.Random } {
     let bs = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => Vec.new() }
     if bs.len() < 16 {
-        return "00000000000000000000000000000000"
+        return ""
     }
     let out = std.bytes.Bytes.with_capacity(32)
     let digits = "0123456789abcdef"
@@ -75,22 +73,29 @@ priv fn gen_token() -> str needs { std.sys.Random } {
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
-pub fn ensure_config(home: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Random } {
+priv fn valid_tokens(admin: str, read: str) -> bool {
+    !admin.is_empty() && !read.is_empty() && admin != read && no_controls(admin) && no_controls(read)
+        && admin != "00000000000000000000000000000000" && read != "00000000000000000000000000000000"
+}
+
+pub fn ensure_config(home: str) -> Option<Map<str,str>> needs { std.sys.Fs, std.sys.Random } {
     let dir = "$home/.config/puffertel"
     let path = "$dir/config"
-    let txt = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => "",
-        std.Malformed { .. } => "",
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .None }
+    let .Ok(guard) = try std.sys.Fs.lock_path(path) else { return .None }
+    defer std.sys.Fs.Lock.release(move guard)
+    let .Ok(file) = try optional_text(path) else { return .None }
+    if file is .Some(txt) {
+        let .Some(m) = parse_kv_file(txt) else { return .None }
+        if !valid_tokens(m.lookup("token") ?? "", m.lookup("read") ?? "") || !valid_port(m.lookup("port") ?? "8420") { return .None }
+        return .Some(m)
     }
-    if !txt.is_empty() {
-        return parse_kv_file(txt)
-    }
-    let _ = try std.sys.Fs.make_dir_all(dir)
     let admin = gen_token()
     let read = gen_token()
+    if !valid_tokens(admin,read) { return .None }
     let base = "$home/.local/share/puffertel"
     let text = "port=8420\ntoken=$admin\nread=$read\ndata=$base/data\npuf=$base/puf\ncheckpoints=$base/checkpoints\n"
-    let _ = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    if (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_err() { return .None }
     parse_kv_file(text)
 }
 
@@ -150,7 +155,7 @@ priv fn post_puf_chunk(url: str, token: str, tmp: str, data: [u8]) -> u64 needs 
     // Pure Blood TCP upload for local hub (zero curl overhead!)
     if parse_loopback_url(url) is .Some((port, path)) {
         if http_request(port, "POST", path, token, "application/octet-stream", data, 25) is .Some(resp) {
-            if resp.code >= 200 && resp.code < 300 {
+            if resp.code == 200 && json_u64_field(resp.body.view_of(),"used") == .Some(data.len()) && json_str_field(resp.body.view_of(),"digest") == digest(data) {
                 return data.len()
             }
         }
@@ -174,140 +179,177 @@ priv fn post_puf_chunk(url: str, token: str, tmp: str, data: [u8]) -> u64 needs 
     std.sys.arg(mut cmd, "Content-Type: application/octet-stream")
     std.sys.arg(mut cmd, "--data-binary")
     std.sys.arg(mut cmd, "@$tmp")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\\n%{http_code}")
+    std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, url)
     std.sys.timeout(mut cmd, 30000000000)
-    let res = try std.sys.Process.run_status(cmd)
-    if res is .Ok(out) {
-        if out.status is .Code { code: 0 } {
-            return data.len()
-        }
+    let result = try std.sys.run_bytes(cmd,4096)
+    if (try std.sys.Fs.remove(tmp)).is_err() { return 0 }
+    if result is .Ok(out) {
+        let text = utf8_lossy(out.stdout.view_of(),0,out.stdout.len())
+        if out.status is .Code { code: 0 } && text == "{\"ok\":true,\"used\":${data.len()},\"digest\":\"${digest(data)}\"}\n200" { return data.len() }
     }
     std.sys.Stdio.eprintln("PufferTel upload failed, retaining offset")
     0
 }
 
-priv fn agent_fetch(path: str, off: u64, ssh_opts: Vec<str>) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
-    if ssh_opts.is_empty() {
-        return load_file_slice(path, off, 1048576)
-    }
-    if !safe_remote_path(path) {
-        return Vec.new()
-    }
-    let args: Vec<str> = Vec.new()
-    for i in 0..ssh_opts.len() { args.push(ssh_opts[i].clone()) }
-    args.push("dd if=$path iflag=skip_bytes,count_bytes bs=65536 skip=$off count=1048576 status=none")
-    run_cmd_stdout("ssh", args, 1048576)
+pub enum FetchResult {
+    Ok { bytes: Vec<u8> },
+    Eof,
+    TransportErr { msg: str },
 }
 
-priv fn run_agent(
-    url: str,
-    token: str,
-    box_name: str,
-    dir: str,
-    ssh_opts: Vec<str>,
-    offsets_path: str,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    let txt = std.sys.Fs.read_text(offsets_path) catch {
-        std.sys.IoError { .. } => "",
-        std.Malformed { .. } => "",
+pub enum PullDecision {
+    Read { offset: u64 },
+    Send { start: u64, used: u64, start_digest: str },
+    Wait,
+    Invalid,
+}
+
+priv fn start_hash(probe: [u8]) -> Option<str> {
+    if probe.len() < 16 || probe[4] != 1 { return .None }
+    let n = 16 + read_u32_le(probe,8).to_u64()
+    if n > probe.len() || !(Store.scan(probe[0..n]) is .Complete { .. }) { return .None }
+    .Some(digest(probe[0..n]))
+}
+
+// Pure transition. Callers retain the old cursor until the Send is acknowledged.
+pub fn pull_file_step(off: u64, old: str, size: u64, probe: [u8], data: [u8]) -> PullDecision {
+    let .Some(gen) = start_hash(probe) else { return .Wait }
+    let start: u64 = if size < off || (!old.is_empty() && old != gen) { 0 } else { off }
+    if start >= size { return .Wait }
+    if data.len() > size-start { return .Invalid }
+    let used = match Store.scan(data) {
+        .Invalid { .. } => return .Invalid,
+        .NeedMore { consumed, required } => {
+            if required > 4194304 && consumed == 0 { return .Invalid }
+            consumed
+        },
+        .Complete { consumed } => consumed,
     }
-    let pos = parse_kv_file(txt)
-    let tmp = "$offsets_path.part"
-    while true {
-        let items: Vec<(u64, str)> = Vec.new()
-        if ssh_opts.is_empty() {
-            walk_puf_files(dir, mut items)
-        } else {
-            let args: Vec<str> = Vec.new()
-            for i in 0..ssh_opts.len() { args.push(ssh_opts[i].clone()) }
-            args.push("find $dir -type f -name '*.puf' -printf '%s\\t%p\\n'")
-            let listing_bytes = run_cmd_stdout("ssh", args, 4194304)
-            let listing = utf8_lossy(listing_bytes.view_of(), 0, listing_bytes.len())
-            let lines = listing.lines()
-            for i in 0..lines.len() {
-                let ln = lines[i].trim()
-                if ln.is_empty() { continue }
-                let tab = ln.find("\t") catch { NotFound => continue }
-                let sz_s = ln[0..tab].trim()
-                let fpath = ln[tab + 1..ln.len()].trim()
-                if fpath.is_empty() { continue }
-                let size = std.num.parse_u64(sz_s) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
-                items.push((size, fpath))
-            }
+    if used > 0 { return .Send { start: start, used: used, start_digest: gen } }
+    if data.len() == size-start { return .Wait }
+    .Read { offset: start + data.len() }
+}
+
+priv fn run_fetch(args: Vec<str>, limit: u64) -> FetchResult needs { std.sys.Process } {
+    let cmd = std.sys.command("ssh")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 30000000000)
+    let .Ok(out) = try std.sys.run_bytes(cmd, limit+1) else { return .TransportErr { msg: "SSH transport failed" } }
+    if !(out.status is .Code { code: 0 }) || out.stdout.len() > limit { return .TransportErr { msg: "SSH failed or excess output" } }
+    if out.stdout.is_empty() { .Eof } else { .Ok { bytes: out.stdout } }
+}
+
+priv fn agent_fetch(path: str, off: u64, limit: u64, opts: Vec<str>) -> FetchResult needs { std.sys.Fs, std.sys.Process } {
+    if opts.is_empty() {
+        let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .TransportErr { msg: "open" } }
+        let b = std.bytes.Bytes.with_capacity(limit)
+        let r = try std.sys.Fs.read_at(fd, off, limit, mut b)
+        if (try std.sys.Fs.close(move fd)).is_err() || r.is_err() { return .TransportErr { msg: "read" } }
+        if b.is_empty() { return .Eof }
+        return .Ok { bytes: std.bytes.Bytes.into_vec(move b) }
+    }
+    if !safe_remote_path(path) { return .TransportErr { msg: "unsafe path" } }
+    let args = opts.clone()
+    args.push("dd if=$path iflag=skip_bytes,count_bytes bs=65536 skip=$off count=$limit status=none")
+    run_fetch(args,limit)
+}
+
+priv fn prepare_pull(path: str, size: u64, opts: Vec<str>, saved: str) -> Option<(u64,str,Vec<u8>)> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let fields = saved.split(":")
+    if fields.is_empty() || fields.len() > 2 || size == 0 { return .None }
+    let off = std.num.parse_u64(fields[0]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let old = if fields.len() == 2 { fields[1].clone() } else { "" }
+    if fields.len() == 2 && old.len() != 64 { return .None }
+    let limit = std.num.min(size, 262160)
+    let .Ok { bytes: probe } = agent_fetch(path, 0, limit, opts) else { return .None }
+    let b = std.bytes.Bytes.new()
+    loop {
+        match pull_file_step(off, old, size, probe.view_of(), b.view_of()) {
+            .Wait => return .None,
+            .Invalid => { std.sys.Stdio.eprintln("Invalid frame in $path, retaining cursor"); return .None },
+            .Read { offset } => {
+                let count = std.num.min(1048576, size-offset)
+                match agent_fetch(path, offset, count, opts) {
+                    .Ok { bytes } => b.push_bytes(bytes.view_of()),
+                    .Eof => return .None,
+                    .TransportErr { msg } => { std.sys.Stdio.eprintln(msg); return .None },
+                }
+            },
+            .Send { start, used, start_digest } => {
+                let .Ok { bytes: check } = agent_fetch(path, 0, limit, opts) else { return .None }
+                if start_hash(check.view_of()) != .Some(start_digest.clone()) { return .None }
+                if start == 0 && start_hash(b.view_of()) != .Some(start_digest.clone()) { return .None }
+                let data = std.bytes.Bytes.into_vec(move b)
+                return .Some((start+used, start_digest, data.slice(0, used)))
+            },
         }
-        let changed = false
-        for i in 0..items.len() {
-            let (size, fpath) = items[i]
-            let off_s = pos.lookup(fpath) ?? "0"
-            let off = std.num.parse_u64(off_s) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
-            if size == off {
-                continue
-            }
-            let target_url = "$url/ingest/puf1?box=${url_encode(box_name)}&stream=${url_encode(fpath)}"
-            let new_off = if size < off {
-                let b = agent_fetch(fpath, 0, ssh_opts)
-                let u = Store.scan_valid_bytes(b.view_of())
-                if u > 0 { post_puf_chunk(target_url, token, tmp, b.view_of()[0..u]) } else { 0 }
-            } else {
-                let b = agent_fetch(fpath, off, ssh_opts)
-                let u = Store.scan_valid_bytes(b.view_of())
-                if u == 0 && off > 0 && !b.is_empty() {
-                    // Restarted file with same run_id grew past old offset; retry from 0.
-                    let b0 = agent_fetch(fpath, 0, ssh_opts)
-                    let u0 = Store.scan_valid_bytes(b0.view_of())
-                    if u0 > 0 { post_puf_chunk(target_url, token, tmp, b0.view_of()[0..u0]) } else { 0 }
-                } else if u > 0 {
-                    let sent = post_puf_chunk(target_url, token, tmp, b.view_of()[0..u])
-                    off + sent
-                } else {
-                    off
+    }
+}
+
+priv fn inventory(dir: str, opts: Vec<str>) -> Option<Vec<(u64,str)>> needs { std.sys.Process, std.sys.Fs } {
+    let items: Vec<(u64,str)> = Vec.new()
+    if opts.is_empty() { walk_puf_files(dir, mut items); return .Some(items) }
+    let args = opts.clone()
+    args.push("find $dir -type f -name '*.puf' -printf '%s\\t%p\\n'")
+    let bytes = match run_fetch(args,4194304) {
+        .TransportErr { .. } => return .None,
+        .Eof => return .Some(items),
+        .Ok { bytes } => bytes,
+    }
+    let .Ok(txt) = try std.text.from_utf8_slice(bytes.view_of()) else { return .None }
+    if !txt.ends_with("\n") { return .None }
+    for ln in txt.lines() {
+        if ln.is_empty() { continue }
+        let parts = ln.split("\t")
+        if parts.len() != 2 || !decimal_digits(parts[0]) || !safe_remote_path(parts[1]) || !parts[1].starts_with("$dir/") || !parts[1].ends_with(".puf") { return .None }
+        let size = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        items.push((size,parts[1].clone()))
+    }
+    .Some(items)
+}
+
+priv fn run_agent(url: str, token: str, box_name: str, dir: str, opts: Vec<str>, offsets: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let .Ok(txt) = try optional_text(offsets) else { std.sys.Stdio.eprintln("Offsets unreadable"); return }
+    let .Some(pos) = parse_kv_file(txt ?? "") else { std.sys.Stdio.eprintln("Invalid offsets"); return }
+    let ident = digest(std.bytes.of_str("$url|$dir|${std.text.join(opts, "|")}").view_of())
+    while true {
+        if inventory(dir,opts) is .Some(items) {
+            for (size, path) in items {
+                let key = "$ident:$path"
+                let saved = pos.lookup(key) ?? (pos.lookup(path) ?? "0")
+                let .Some((end, gen, data)) = prepare_pull(path,size,opts,saved) else { continue }
+                let target = "$url/ingest/puf1?box=${url_encode(box_name)}&stream=${url_encode(path)}"
+                if post_puf_chunk(target,token,"$offsets.part",data.view_of()) == data.len() {
+                    pos.insert(key, "$end:$gen")
+                    if !save_kv_file(offsets,pos) { std.sys.Stdio.eprintln("Cannot persist offsets"); return }
                 }
             }
-            if new_off != off {
-                pos.insert(fpath.clone(), "$new_off")
-                changed = true
-            }
-        }
-        if changed {
-            save_kv_file(offsets_path, pos)
-        }
+        } else { std.sys.Stdio.eprintln("Could not read complete SSH inventory") }
         std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
     }
 }
 
-priv fn offline_scanner(
-    dir: str,
-    db: std.sync.Shared<std.sync.Mutex<Store>>,
-    cfg: Config,
-) needs { std.sys.Fs, std.sys.Clock } {
-    if dir.is_empty() {
-        return
-    }
-    let off_path = "${cfg.journal_path}.offsets"
-    let txt = std.sys.Fs.read_text(off_path) catch {
-        std.sys.IoError { .. } => "",
-        std.Malformed { .. } => "",
-    }
-    let pos = parse_kv_file(txt)
+priv fn offline_scanner(dir: str, db: std.sync.Shared<std.sync.Mutex<Store>>, cfg: Config)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if dir.is_empty() { return }
+    let path = "${cfg.journal_path}.offsets"
+    let .Ok(txt) = try optional_text(path) else { std.sys.Stdio.eprintln("Offsets unreadable"); return }
+    let .Some(pos) = parse_kv_file(txt ?? "") else { std.sys.Stdio.eprintln("Invalid offsets"); return }
     while true {
-        let items: Vec<(u64, str)> = Vec.new()
+        let items: Vec<(u64,str)> = Vec.new()
         walk_puf_files(dir, mut items)
-        let changed = false
-        for i in 0..items.len() {
-            let (_, fpath) = items[i]
-            let off_s = pos.lookup(fpath) ?? "0"
-            let off = std.num.parse_u64(off_s) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
-            let data = load_file_slice(fpath, off, 1048576)
-            if !data.is_empty() {
-                let n = push_frames(db, cfg, fpath, data.view_of(), true)
-                if n > 0 {
-                    pos.insert(fpath.clone(), "${off + n}")
-                    changed = true
+        for (size, file) in items {
+            let .Some((end, gen, data)) = prepare_pull(file,size,Vec.new(),pos.lookup(file) ?? "0") else { continue }
+            if push_frames(db,cfg,file,data.view_of(),false) is .Ok(n) {
+                if n == data.len() {
+                    pos.insert(file.clone(), "$end:$gen")
+                    if !save_kv_file(path,pos) { std.sys.Stdio.eprintln("Cannot persist offsets"); return }
                 }
             }
-        }
-        if changed {
-            save_kv_file(off_path, pos)
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 1500000000 })
     }
@@ -317,13 +359,14 @@ priv fn unix_listener_loop(
     sock_path: str,
     db: std.sync.Shared<std.sync.Mutex<Store>>,
     cfg: Config,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, std.os.Libc } {
     if sock_path.is_empty() {
         return
     }
     let _ = try std.sys.Fs.remove(sock_path)
     let l_res = try std.os.unix_listen(sock_path, 128)
     let .Ok(listener) = l_res else { return }
+    let session = std.time.wall_ns()
     let ch = std.sync.Channel.new<std.os.Fd>(64)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -336,12 +379,17 @@ priv fn unix_listener_loop(
                     let item = try ch.recv()
                     let .Ok(cfd) = item else { break }
                     n += 1
-                    let src = "unix-${wid * 100000 + n}"
+                    let src = "unix-$session-$wid-$n"
                     let buf = std.bytes.Bytes.with_capacity(65536)
                     loop {
                         let got = std.sys.Net.recv_upto(cfd, mut buf, 524304) catch { std.sys.IoError { .. } => 0 }
-                        if got == 0 { break }
-                        let used = push_frames(db_w, cfg_w, src, buf.view_of(), true)
+                        if got == 0 {
+                            if !buf.is_empty() { std.sys.Stdio.eprintln("Incomplete Unix stream $src") }
+                            break
+                        }
+                        if buf.len() > 4194304 || Store.scan(buf.view_of()) is .Invalid { .. } { std.sys.Stdio.eprintln("Invalid Unix stream $src"); break }
+                        let .Ok(used) = push_frames(db_w, cfg_w, src, buf.view_of(), true) else { std.sys.Stdio.eprintln("Journal write failed"); break }
+                        if used == 0 && !(Store.scan(buf.view_of()) is .NeedMore { .. }) { break }
                         if used > 0 {
                             buf.consume(used)
                         }
@@ -383,20 +431,13 @@ pub fn run_server(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         return 0
     }
     let home = env_or("HOME", ".")
-    let settings = ensure_config(home)
+    let .Some(settings) = ensure_config(home) else { std.sys.Stdio.eprintln("Invalid or unavailable configuration"); return 1 }
     if flag_present(args, "--init") {
         return 0
     }
     if flag_present(args, "--compact") {
         let data_dir = opt_val(args, "--data-dir", settings.lookup("data") ?? "./data")
-        let jpath = "$data_dir/frames.log"
-        let (raw_in, zst_out) = compact_journal_zstd(jpath)
-        if raw_in == 0 {
-            let _ = try std.sys.Stdio.write_out("Nothing new to compact in $jpath\n")
-        } else {
-            let _ = try std.sys.Stdio.write_out("Compacted ${raw_in} raw bytes -> ${zst_out} bytes in $jpath.zst\n")
-        }
-        return 0
+        return maintenance(data_dir,"$home/.config/puffertel","compact",args)
     }
 
     let agent_url = opt_val(args, "--agent", "")
@@ -406,13 +447,16 @@ pub fn run_server(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         let ssh_host = opt_val(args, "--ssh", "")
         let ssh_port = opt_val(args, "--ssh-port", "22")
         let ssh_key = opt_val(args, "--ssh-key", "")
-        if !safe_key(box_name) || (!ssh_host.is_empty() && (!puf_dir.starts_with("/") || !safe_remote_path(puf_dir))) {
+        if !valid_port(ssh_port) || !valid_key_path(ssh_key) || !safe_key(box_name) || (!ssh_host.is_empty() && (!safe_ssh_host(ssh_host) || !puf_dir.starts_with("/") || !safe_remote_path(puf_dir))) {
             std.sys.Stdio.eprintln("Invalid box or remote path")
             return 1
         }
         let data_dir = opt_val(args, "--data-dir", settings.lookup("data") ?? "./data")
         let off_dir = "$data_dir/ssh_offsets"
-        let _ = try std.sys.Fs.make_dir_all(off_dir)
+        if (try std.sys.Fs.make_dir_all(off_dir)).is_err() { return 1 }
+        let .Ok(owner) = try std.sys.Fs.try_lock_path("$data_dir/.agent-$box_name") else { return 1 }
+        let .Some(lock) = move owner else { return 1 }
+        defer std.sys.Fs.Lock.release(move lock)
         let tok = env_or("PUF_ADMIN_TOKEN", opt_val(args, "--admin-token", settings.lookup("token") ?? ""))
         let ssh_opts: Vec<str> = Vec.new()
         if !ssh_host.is_empty() {
@@ -428,6 +472,7 @@ pub fn run_server(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
             }
             ssh_opts.push("-p")
             ssh_opts.push(ssh_port)
+            ssh_opts.push("--")
             ssh_opts.push(ssh_host)
         }
         run_agent(agent_url, tok, box_name, puf_dir, ssh_opts, "$off_dir/$box_name")
@@ -438,7 +483,9 @@ pub fn run_server(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     let port_s = opt_val(args, "--port", settings.lookup("port") ?? "8420")
     let port = (std.num.parse_u64(port_s) catch { std.Malformed { .. } => 8420, std.Overflow { .. } => 8420 }).to_u16()
     let data_dir = opt_val(args, "--data-dir", settings.lookup("data") ?? "./data")
-    let _ = try std.sys.Fs.make_dir_all(data_dir)
+    if (try std.sys.Fs.make_dir_all(data_dir)).is_err() || !valid_port(port_s) { return 1 }
+    let .Ok(lock) = try lock_store(data_dir) else { return 1 }
+    defer std.sys.Fs.Lock.release(move lock)
     let eval_s = opt_val(args, "--eval-allow", "")
     let eval_allow = if eval_s.is_empty() { Vec.new() } else { eval_s.split(",") }
     let cfg = Config {
@@ -461,7 +508,10 @@ pub fn run_server(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     }
 
     let st = Store.new()
-    st.reload_journal(cfg.journal_path)
+    if !valid_tokens(cfg.admin_token,cfg.read_token) || !recover_store(mut st,cfg.journal_path) {
+        std.sys.Stdio.eprintln("Invalid credentials or unsafe journal, refusing startup")
+        return 1
+    }
     let ip = std.sys.Ipv4Addr.parse(cfg.host) catch { std.Malformed { .. } => std.sys.Ipv4Addr.LOCALHOST }
     let addr = std.sys.SocketAddr.V4 { ip: ip, port: cfg.port }
     let l_res = try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128 })
@@ -471,7 +521,6 @@ pub fn run_server(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     }
     std.sys.Process.ignore_sigpipe()
     let _ = try std.sys.Stdio.write_out("PufferTel http://${cfg.host}:${cfg.port}\n")
-    let is_loop = cfg.host == "127.0.0.1"
     let db = std.sync.Shared.new_mutex(move st)
     let http_ch = std.sync.Channel.new<std.os.Fd>(256)
     scope {
@@ -497,6 +546,7 @@ pub fn run_server(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
                 while true {
                     let item = try http_ch.recv()
                     let .Ok(cfd) = item else { break }
+                    let is_loop = (std.os.peer_addr(cfd) catch { std.os.Errno { .. } => 0 }) == 0x7f000001
                     handle_http_conn(move cfd, db_w, cfg_w, is_loop)
                 }
                 std.sync.Shared.release_mutex(move db_w)

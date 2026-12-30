@@ -134,7 +134,25 @@ pub fn render_page(
         })
         .unwrap_or(&fallback["pages"][pname]);
 
+    let node = if valid_layout(node, 0, &mut 512) { node } else { &fallback["pages"][pname] };
     render_node(s, runs, layer, node, w, h)
+}
+
+fn valid_layout(node: &Value, depth: usize, remaining: &mut usize) -> bool {
+    if depth >= 16 || *remaining == 0 || !node.is_object() {
+        return false;
+    }
+    *remaining -= 1;
+    for key in ["pad", "gap", "height", "width", "weight"] {
+        if let Some(n) = node[key].as_f64() {
+            if !(0.0..=10000.0).contains(&n) || (key == "weight" && n < 0.001) {
+                return false;
+            }
+        }
+    }
+    node["children"].as_array().map_or(true, |children| {
+        children.iter().all(|child| valid_layout(child, depth + 1, remaining))
+    })
 }
 
 fn auto_height(s: &State, node: &Value) -> f32 {
@@ -315,7 +333,7 @@ fn metric_group(s: &State, node: &Value, w: f32, h: f32) -> El {
     let multi = sel_runs.len() >= 2;
     let compact = h <= 36.5;
 
-    for (idx, item) in items.iter().enumerate() {
+    for (idx, item) in items.iter().take(10).enumerate() {
         let key = item["key"].as_str().or_else(|| item.as_str()).unwrap_or("");
         if key.is_empty() {
             continue;

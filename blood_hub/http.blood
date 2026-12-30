@@ -140,8 +140,8 @@ pub fn url_encode(s: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
-pub fn parse_query(qs: str) -> Map<str, str> {
-    let m: Map<str, str> = Map.new()
+pub fn parse_query(qs: str) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, str> = std.SecureMap.new()?
     if qs.is_empty() {
         return m
     }
@@ -187,39 +187,46 @@ pub fn json_u64_field(body: [u8], key: str) -> Option<u64> {
     .Some(n)
 }
 
-pub fn append_journal(path: str, source: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn append_checked(path: str, offset: u64, rec: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Append)?
-    let rec = std.bytes.Bytes.with_capacity(8 + source.len() + data.len())
-    rec.push_u32_le(source.len().to_u32())
-    rec.push_u32_le(data.len().to_u32())
-    rec.push_str(source)
-    rec.push_bytes(data)
-    let wr = try std.sys.Fs.write_all(fd, rec.view_of())
-    let _ = try std.sys.Fs.close(move fd)
-    wr?
+    let write = try {
+        if std.sys.Fs.size(fd)? != offset { fail std.sys.io(.Invalid, path) }
+        std.sys.Fs.write_all(fd, rec.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+    write?
+    if offset == 0 { sync_parent(path)? }
+    let read_fd = std.sys.Fs.open(path, .Read)?
+    let buf = std.bytes.Bytes.with_capacity(rec.len())
+    let result = try std.sys.Fs.read_at(read_fd, offset, rec.len(), mut buf)
+    std.sys.Fs.close(move read_fd)?
+    if result? != rec.len() || digest(buf.view_of()) != digest(rec.view_of()) { fail std.sys.io(.Invalid, path) }
 }
 
-pub fn push_frames(
-    db: std.sync.Shared<std.sync.Mutex<Store>>,
-    cfg: Config,
-    source: str,
-    data: [u8],
-    allow_partial: bool,
-) -> u64 needs { std.sys.Fs } {
-    if data.is_empty() {
-        return 0
+pub fn commit_frames(mut st: Store, path: str, source: str, data: [u8], partial: bool) -> Result<u64,str> needs { std.sys.Fs } {
+    let used = match Store.scan(data) {
+        .Complete { consumed } => consumed,
+        .NeedMore { consumed, .. } => if partial { consumed } else { 0 },
+        .Invalid { .. } => 0,
     }
+    let prev = st.sources.lookup(source) ?? ""
+    if used == 0 || used > 4194304 || source.len() > 4096 || (prev.is_empty() && data[4] != 1) {
+        return .Ok(0)
+    }
+    let batch = data[0..used]
+    let (gen, start) = source_range(st.ranges, source, batch)
+    let rec = ptj_record(st.records, source, batch, gen, start)
+    if (try append_checked(st.segment_path(path), st.offset, rec)).is_err() { return .Err("journal append failed") }
+    let (_, next) = st.ingest(batch, source, prev)
+    st.ranges.insert(source.clone(), (gen, start+used))
+    st.record_commit(source, next, used)
+    .Ok(used)
+}
+
+pub fn push_frames(db: std.sync.Shared<std.sync.Mutex<Store>>, cfg: Config, source: str, data: [u8], partial: bool) -> Result<u64,str> needs { std.sys.Fs } {
     std.sync.Shared.with_mutex(db) { mut st =>
-        let prev = st.sources.lookup(source) ?? ""
-        let (used, next_h) = st.ingest(data, source, prev)
-        let ok = used > 0 && (allow_partial || used == data.len())
-        if !ok {
-            return 0
-        }
-        let seg = st.segment_path(cfg.journal_path)
-        let _ = try append_journal(seg, source, data[0..used])
-        st.record_commit(source, next_h, used)
-        used
+        commit_frames(mut st, cfg.journal_path, source, data, partial)
     }
 }
 
@@ -250,12 +257,11 @@ priv fn session_cookie(tok: str, share: bool) -> str {
     "Set-Cookie: puf_session=$tok; HttpOnly; SameSite=Lax; Path=/$sec\r\n"
 }
 
-priv fn load_first_file(paths: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    for i in 0..paths.len() {
-        if (try std.sys.Fs.read(paths[i])) is .Ok(bytes) {
-            if !bytes.is_empty() {
-                return .Some(bytes)
-            }
+priv fn load_first_file(paths: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in paths {
+        if optional_text(path)? is .Some(txt) {
+            if path.ends_with(".json") && (try std.json.Value.parse(txt)).is_err() { fail std.sys.io(.Invalid,path) }
+            return .Some(std.bytes.of_str(txt))
         }
     }
     .None
@@ -333,10 +339,7 @@ priv fn sandbox_file(root: str, raw_path: str, range_hdr: str, is_ui: bool) -> R
 }
 
 priv fn list_boxes_reply(db: std.sync.Shared<std.sync.Mutex<Store>>, home: str) -> Reply needs { std.sys.Fs } {
-    let conf_text = std.sys.Fs.read_text("$home/.config/puffertel/boxes.conf") catch {
-        std.sys.IoError { .. } => "",
-        std.Malformed { .. } => "",
-    }
+    let conf_text = optional_text("$home/.config/puffertel/boxes.conf") catch { std.sys.IoError { .. } => return reply_err(500) } ?? ""
     let out = std.bytes.Bytes.new()
     out.push_str("{\"boxes\":[")
     let lines = conf_text.lines()
@@ -344,7 +347,7 @@ priv fn list_boxes_reply(db: std.sync.Shared<std.sync.Mutex<Store>>, home: str) 
     for i in 0..lines.len() {
         let ln = lines[i].trim()
         if ln.is_empty() || ln.starts_with("#") { continue }
-        let sp = ln.find(" ") catch { NotFound => continue }
+        let sp = ln.find(" ") catch { NotFound => return reply_err(500) }
         let name = ln[0..sp].trim()
         let rest = ln[sp + 1..ln.len()].trim()
         let sp2 = rest.find(" ") catch { NotFound => rest.len() }
@@ -411,26 +414,26 @@ pub fn dispatch(
     cfg: Config,
     method: str,
     target: str,
-    headers: Map<str, str>,
+    headers: std.SecureMap<str, str>,
     body: [u8],
     is_loopback: bool,
-) -> Reply needs { std.sys.Fs, std.sys.Process } {
+) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     let qpos = target.find("?") catch { NotFound => target.len() }
     let path = url_decode(target[0..qpos].clone())
     let qs = if qpos < target.len() { target[qpos + 1..target.len()].clone() } else { "" }
-    let q = parse_query(qs)
+    let q = parse_query(qs) catch { std.sys.IoError { .. } => return reply_err(500) }
     let is_head = method == "HEAD"
     let is_static = (is_head || method == "GET") && (path == "/" || path.starts_with("/assets/"))
     if is_static {
         let rel = if path == "/" { "index.html" } else { path[1..path.len()] }
-        let range = headers.lookup("range") ?? ""
+        let range = headers.get_cloned("range") ?? ""
         return sandbox_file(cfg.ui_dir, rel, range, true)
     }
     if method == "POST" && path == "/auth/logout" {
         return reply_json(200, session_cookie("; Max-Age=0", cfg.share), "{}")
     }
     if method == "GET" && path == "/auth/login" {
-        let tok = q.lookup("token") ?? ""
+        let tok = q.get_cloned("token") ?? ""
         let role = classify_role(cfg.read_token, cfg.admin_token, tok)
         if role == .None { return reply_err(401) }
         return reply_json(303, "${session_cookie(tok, cfg.share)}Location: /\r\n", "{}")
@@ -449,12 +452,12 @@ pub fn dispatch(
         || headers.contains("forwarded")
         || headers.contains("x-real-ip")
     let local_ok = local_admin(is_loopback, cfg.local_no_auth || cfg.host == "127.0.0.1", has_proxy, cfg.share || cfg.require_auth)
-    let auth_hdr = headers.lookup("authorization") ?? ""
+    let auth_hdr = headers.get_cloned("authorization") ?? ""
     let auth_low = ascii_lower(auth_hdr)
     let given_role = if auth_low.starts_with("bearer ") {
         classify_role(cfg.read_token, cfg.admin_token, auth_hdr[7..auth_hdr.len()].trim())
     } else {
-        cookie_role(headers.lookup("cookie") ?? "", cfg.read_token, cfg.admin_token)
+        cookie_role(headers.get_cloned("cookie") ?? "", cfg.read_token, cfg.admin_token)
     }
     let role: Role = if local_ok { .Admin } else { given_role }
     let needs_admin = path == "/api/eval/start"
@@ -463,6 +466,12 @@ pub fn dispatch(
         || path == "/api/boxes/remove"
         || path == "/api/experiments/update"
     let act: Action = if needs_admin { .Admin } else { .Read }
+    if method == "POST" && needs_admin && !(auth_low.starts_with("bearer ") && given_role == .Admin) {
+        let host = headers.get_cloned("host") ?? ""
+        let origin = headers.get_cloned("origin") ?? ""
+        if host.is_empty() || (origin != "http://$host" && origin != "https://$host") { return reply_err(403) }
+        if local_ok && host != "127.0.0.1:${cfg.port}" && host != "localhost:${cfg.port}" { return reply_err(403) }
+    }
     if role == .None {
         return reply_err(401)
     }
@@ -475,18 +484,18 @@ pub fn dispatch(
         return reply_json(200, "", "{\"role\":\"${role_name(role)}\",\"auth_required\":$req}")
     }
     if method == "POST" && path == "/ingest/puf1" {
-        let bx = q.lookup("box") ?? ""
+        let bx = q.get_cloned("box") ?? ""
         let box_s = if bx.is_empty() { "push" } else { bx }
-        let stream = q.lookup("stream") ?? ""
+        let stream = q.get_cloned("stream") ?? ""
         let src = if stream.is_empty() { box_s } else { "$box_s|$stream" }
         if src.len() > 1024 {
             return reply_err(400)
         }
-        let used = push_frames(db, cfg, src, body, false)
+        let .Ok(used) = push_frames(db, cfg, src, body, false) else { return reply_err(500) }
         if used == 0 {
             return reply_err(400)
         }
-        return reply_json(200, "", "{\"ok\":true}")
+        return reply_json(200, "", "{\"ok\":true,\"used\":$used,\"digest\":\"${digest(body)}\"}")
     }
     if method == "GET" && path == "/api/runs" {
         let json_bytes = std.sync.Shared.with_mutex(db) { st => st.describe_runs_json() }
@@ -510,30 +519,30 @@ pub fn dispatch(
         return run_puffertel_cli(cfg.home, ["remove-box", name])
     }
     if method == "GET" && path == "/api/view" {
-        let run_id = q.lookup("run") ?? ""
-        let run_hash = q.lookup("hash") ?? ""
-        let env_name = q.lookup("env") ?? ""
+        let run_id = q.get_cloned("run") ?? ""
+        let run_hash = q.get_cloned("hash") ?? ""
+        let env_name = q.get_cloned("env") ?? ""
         let base = "${cfg.home}/.config/puffertel/views"
         let paths: Vec<str> = Vec.new()
         if safe_key(run_id) { paths.push("$base/runs/$run_id.json") }
         if safe_key(run_hash) { paths.push("$base/runs/$run_hash.json") }
         if safe_key(env_name) { paths.push("$base/envs/$env_name.json") }
         paths.push("$base/global.json")
-        if load_first_file(paths) is .Some(bytes) {
+        if (load_first_file(paths) catch { std.sys.IoError { .. } => return reply_err(500) }) is .Some(bytes) {
             return reply_bytes(200, "application/json", "", move bytes)
         }
         return reply_json(200, "", "{}")
     }
     if method == "GET" && path == "/api/report" {
-        let run_id = q.lookup("run") ?? ""
-        let run_hash = q.lookup("hash") ?? ""
-        let base = "${cfg.home}/.local/share/puffertel/data/reports"
+        let run_id = q.get_cloned("run") ?? ""
+        let run_hash = q.get_cloned("hash") ?? ""
+        let base = "${cfg.data_dir}/reports"
         let paths: Vec<str> = Vec.new()
         if safe_key(run_id) { paths.push("$base/$run_id.json") }
         if safe_key(run_hash) { paths.push("$base/$run_hash.json") }
         if safe_key(run_id) { paths.push("$base/$run_id.md") }
         if safe_key(run_hash) { paths.push("$base/$run_hash.md") }
-        if load_first_file(paths) is .Some(bytes) {
+        if (load_first_file(paths) catch { std.sys.IoError { .. } => return reply_err(500) }) is .Some(bytes) {
             let txt = utf8_lossy(bytes.view_of(), 0, bytes.len())
             let out = std.bytes.Bytes.new()
             out.push_str("{\"text\":")
@@ -544,11 +553,9 @@ pub fn dispatch(
         return reply_json(200, "", "{\"text\":\"\"}")
     }
     if method == "GET" && path == "/api/experiments" {
-        let p = "${cfg.home}/.local/share/puffertel/data/experiments.json"
-        if (try std.sys.Fs.read(p)) is .Ok(bytes) {
-            if !bytes.is_empty() {
-                return reply_bytes(200, "application/json", "", move bytes)
-            }
+        let p = "${cfg.data_dir}/experiments.json"
+        if (load_first_file([p]) catch { std.sys.IoError { .. } => return reply_err(500) }) is .Some(bytes) {
+            return reply_bytes(200, "application/json", "", move bytes)
         }
         return reply_json(200, "", "{}")
     }
@@ -581,18 +588,18 @@ pub fn dispatch(
         return run_puffertel_cli(cfg.home, args)
     }
     if method == "GET" && path == "/api/series" {
-        let runs_q = q.lookup("runs") ?? ""
+        let runs_q = q.get_cloned("runs") ?? ""
         let run_hashes = if runs_q.is_empty() { Vec.new() } else { runs_q.split(",") }
-        let metric = q.lookup("metric") ?? ""
-        let mode = q.lookup("x") ?? "steps"
-        let b_str = q.lookup("buckets") ?? "512"
+        let metric = q.get_cloned("metric") ?? ""
+        let mode = q.get_cloned("x") ?? "steps"
+        let b_str = q.get_cloned("buckets") ?? "512"
         let buckets = (std.num.parse_u64(b_str) catch { std.Malformed { .. } => 512, std.Overflow { .. } => 512 }).to_u32()
-        let lo = if q.lookup("x_min") is .Some(s) {
+        let lo = if q.get_cloned("x_min") is .Some(s) {
             (std.num.parse_f64(s) catch { std.Malformed { .. } => std.f64.NEG_INFINITY }).to_f32()
         } else {
             std.f32.NEG_INFINITY
         }
-        let hi = if q.lookup("x_max") is .Some(s) {
+        let hi = if q.get_cloned("x_max") is .Some(s) {
             (std.num.parse_f64(s) catch { std.Malformed { .. } => std.f64.INFINITY }).to_f32()
         } else {
             std.f32.INFINITY
@@ -601,15 +608,15 @@ pub fn dispatch(
         return reply_bin(200, move bin)
     }
     if method == "GET" && path == "/api/run_series" {
-        let run_h = q.lookup("run") ?? ""
-        let mode = q.lookup("x") ?? "steps"
-        let b_str = q.lookup("buckets") ?? "48"
+        let run_h = q.get_cloned("run") ?? ""
+        let mode = q.get_cloned("x") ?? "steps"
+        let b_str = q.get_cloned("buckets") ?? "48"
         let buckets = (std.num.parse_u64(b_str) catch { std.Malformed { .. } => 48, std.Overflow { .. } => 48 }).to_u32()
         let bin = std.sync.Shared.with_mutex(db) { st => st.encode_pfs2(run_h, mode, buckets) }
         return reply_bin(200, move bin)
     }
     if method == "GET" && path == "/api/eval/latest" {
-        let run_h = q.lookup("run") ?? ""
+        let run_h = q.get_cloned("run") ?? ""
         let frame = std.sync.Shared.with_mutex(db) { st =>
             if st.by_hash.lookup(run_h) is .Some(idx) {
                 st.runs[idx].eval_frame.clone()
@@ -623,7 +630,7 @@ pub fn dispatch(
         return reply_bin(200, move frame)
     }
     if method == "GET" && path == "/api/checkpoints" {
-        let run_h = q.lookup("run") ?? ""
+        let run_h = q.get_cloned("run") ?? ""
         let res = std.sync.Shared.with_mutex(db) { st =>
             let .Some(idx) = st.by_hash.lookup(run_h) else { return Option.None }
             let out = std.bytes.Bytes.new()
@@ -642,8 +649,8 @@ pub fn dispatch(
         return reply_err(404)
     }
     if method == "GET" && path == "/api/checkpoints/download" {
-        let run_h = q.lookup("run") ?? ""
-        let id_s = q.lookup("id") ?? ""
+        let run_h = q.get_cloned("run") ?? ""
+        let id_s = q.get_cloned("id") ?? ""
         let ck_id = std.num.parse_u64(id_s) catch {
             std.Malformed { .. } => return reply_err(400),
             std.Overflow { .. } => return reply_err(400),
@@ -657,7 +664,7 @@ pub fn dispatch(
         if ck_path.is_empty() {
             return reply_err(404)
         }
-        let range = headers.lookup("range") ?? ""
+        let range = headers.get_cloned("range") ?? ""
         return sandbox_file(cfg.checkpoint_dir, ck_path, range, false)
     }
     if method == "POST" && path == "/api/eval/start" {
@@ -739,7 +746,7 @@ pub fn handle_http_conn(
     db: std.sync.Shared<std.sync.Mutex<Store>>,
     cfg: Config,
     is_loopback: bool,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let buf = std.bytes.Bytes.with_capacity(4096)
     let hdr_end: Option<u64> = .None
     while hdr_end is .None {
@@ -748,51 +755,29 @@ pub fn handle_http_conn(
             let _ = try std.sys.Net.close(move fd)
             return
         }
-        if buf.len() > 131072 {
+        hdr_end = find_header_end(buf.view_of())
+        if (hdr_end ?? buf.len()) > 32768 {
             send_reply(fd, reply_err(413), false)
             let _ = try std.sys.Net.close(move fd)
             return
         }
-        hdr_end = find_header_end(buf.view_of())
     }
     let .Some(hend) = hdr_end else {
         let _ = try std.sys.Net.close(move fd)
         return
     }
-    let hdr_text = utf8_lossy(buf.view_of(), 0, hend)
-    let lines = hdr_text.lines()
-    if lines.is_empty() {
-        let _ = try std.sys.Net.close(move fd)
-        return
-    }
-    let req_parts = lines[0].trim().split(" ")
-    if req_parts.len() < 2 {
+    let .Some((method, target, headers)) = parse_headers(buf.view_of()[0..hend]) else {
         send_reply(fd, reply_err(400), false)
         let _ = try std.sys.Net.close(move fd)
         return
     }
-    let method = req_parts[0]
-    let target = req_parts[1]
-    let headers: Map<str, str> = Map.new()
-    for i in 1..lines.len() {
-        let ln = lines[i].trim()
-        if ln.is_empty() { continue }
-        let col = ln.find(":") catch { NotFound => continue }
-        let k = ascii_lower(ln[0..col].trim())
-        let v = ln[col + 1..ln.len()].trim()
-        headers.insert(k, v)
-    }
-    if headers.contains("transfer-encoding") {
-        send_reply(fd, reply_err(400), false)
-        let _ = try std.sys.Net.close(move fd)
-        return
-    }
-    let cl_str = headers.lookup("content-length") ?? "0"
+    let cl_str = headers.get_cloned("content-length") ?? "0"
     let cl = std.num.parse_u64(cl_str) catch {
         std.Malformed { .. } => 4294967295,
         std.Overflow { .. } => 4294967295,
     }
-    if cl > 2097152 {
+    let cap: u64 = if target == "/ingest/puf1" || target.starts_with("/ingest/puf1?") { 4194304 } else { 262144 }
+    if cl > cap || !decimal_digits(cl_str) {
         send_reply(fd, reply_err(413), false)
         let _ = try std.sys.Net.close(move fd)
         return
@@ -813,10 +798,30 @@ pub fn handle_http_conn(
     let _ = try std.sys.Net.close(move fd)
 }
 
+priv fn parse_headers(raw: [u8]) -> Option<(str,str,std.SecureMap<str,str>)> needs { std.sys.Random } {
+    if raw.len() > 32768 { return .None }
+    let .Ok(txt) = try std.text.from_utf8_slice(raw) else { return .None }
+    let lines = txt.split("\r\n")
+    if lines.len() < 3 || lines.len() > 67 || lines[0].len() > 8192 || !no_controls(lines[0]) { return .None }
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 || !parts[1].starts_with("/") || (parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0") { return .None }
+    let headers: std.SecureMap<str,str> = std.SecureMap.new() catch { std.sys.IoError { .. } => return .None }
+    for i in 1..lines.len()-2 {
+        let ln = lines[i]
+        let col = ln.find(":") catch { NotFound => return .None }
+        let k = ascii_lower(ln[0..col].clone())
+        if !no_controls(ln) || k.is_empty() || k.contains(" ") || k == "transfer-encoding" || headers.contains(k) { return .None }
+        headers.insert(k, ln[col+1..ln.len()].trim())
+    }
+    .Some((parts[0].clone(), parts[1].clone(), headers))
+}
+
 test "url decode and query parse" {
+    provide { std.sys.Host } {
     assert url_decode("env%2Fscore+x") == "env/score x"
-    let q = parse_query("runs=a,b&metric=env%2Fscore&buckets=48")
-    assert (q.lookup("runs") ?? "") == "a,b"
-    assert (q.lookup("metric") ?? "") == "env/score"
-    assert (q.lookup("buckets") ?? "") == "48"
+    let .Ok(q) = try parse_query("runs=a,b&metric=env%2Fscore&buckets=48") else { assert false; return }
+    assert (q.get_cloned("runs") ?? "") == "a,b"
+    assert (q.get_cloned("metric") ?? "") == "env/score"
+    assert (q.get_cloned("buckets") ?? "") == "48"
+}
 }

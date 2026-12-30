@@ -496,14 +496,11 @@ fn render_live_frame(b: &[u8], width: f32, height: f32) -> El {
         .size(width, height)
         .center()
         .child(label("Invalid or unsupported evaluation frame", 14., GOLD));
-    if b.len() < 48 || &b[..5] != b"PUF1\x05" || word(b, 8) as usize != b.len() - 16 {
+    if !crate::hub::valid_eval_frame(b) {
         return bad;
     }
-    let (w, h, fmt) = (word(b, 28) & 65535, word(b, 28) >> 16, b[32]);
-    let bytes = if fmt == 1 { 3 } else { 4 };
-    if !(1..=3).contains(&fmt) || w * h == 0 || (w * h) as u64 * bytes != (b.len() - 48) as u64 {
-        return bad;
-    }
+    let Some(dims) = word(b, 28) else { return bad };
+    let (w, h, fmt) = (dims & 65535, dims >> 16, b[32]);
     let mode = ["", "RGB24", "RGBA32", "ANSI 16"][fmt as usize];
     let hud_h = 74.;
     let stage_h = (height - hud_h - 16.).max(160.);
@@ -553,12 +550,12 @@ fn render_live_frame(b: &[u8], width: f32, height: f32) -> El {
     panel = panel.child(screen.absolute(18., 8.));
 
     let hud = [
-        ("EPISODE", wide(b, 16).to_string()),
-        ("STEP", word(b, 24).to_string()),
-        ("REWARD", format!("{:+.2}", f32::from_bits(word(b, 36)))),
-        ("RETURN", format!("{:.2}", f32::from_bits(word(b, 40)))),
-        ("ACTION", word(b, 44).to_string()),
-        ("SEQ", word(b, 12).to_string()),
+        ("EPISODE", wide(b, 16).unwrap_or_default().to_string()),
+        ("STEP", word(b, 24).unwrap_or_default().to_string()),
+        ("REWARD", format!("{:+.2}", f32::from_bits(word(b, 36).unwrap_or_default()))),
+        ("RETURN", format!("{:.2}", f32::from_bits(word(b, 40).unwrap_or_default()))),
+        ("ACTION", word(b, 44).unwrap_or_default().to_string()),
+        ("SEQ", word(b, 12).unwrap_or_default().to_string()),
     ];
     for (i, (k, v)) in hud.iter().enumerate() {
         let x = 20. + i as f32 * (width - 40.) / 6.;

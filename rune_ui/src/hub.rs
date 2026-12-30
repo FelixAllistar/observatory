@@ -89,36 +89,65 @@ pub fn metrics(r: &Value) -> impl Iterator<Item = &str> {
         .flatten()
         .filter_map(Value::as_str)
 }
-pub fn word(v: &[u8], p: usize) -> u32 {
-    u32::from_le_bytes(v[p..p + 4].try_into().unwrap())
+pub fn word(v: &[u8], p: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(v.get(p..p.checked_add(4)?)?.try_into().ok()?))
 }
-pub fn wide(v: &[u8], p: usize) -> u64 {
-    u64::from_le_bytes(v[p..p + 8].try_into().unwrap())
+pub fn wide(v: &[u8], p: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(v.get(p..p.checked_add(8)?)?.try_into().ok()?))
 }
+
+fn buckets(bytes: &[u8], n: usize) -> Result<Vec<Sample>> {
+    if n > bytes.len() / 16 {
+        return Err("Truncated buckets".into());
+    }
+    (0..n).map(|i| {
+        let mut sample = [0.; 4];
+        for (k, v) in sample.iter_mut().enumerate() {
+            *v = f32::from_bits(word(bytes, 4 * (k * n + i)).ok_or("Missing sample")?);
+        }
+        let [_, lo, hi, mean] = sample;
+        if !sample.iter().all(|v| v.is_finite()) || !(lo <= mean && mean <= hi) {
+            return Err("Invalid bucket".into());
+        }
+        Ok(sample)
+    }).collect()
+}
+
+pub fn valid_eval_frame(b: &[u8]) -> bool {
+    if !(48..=2_097_168).contains(&b.len()) || &b[..5] != b"PUF1\x05"
+        || word(b, 8) != Some((b.len() - 16) as u32) {
+        return false;
+    }
+    let Some(dims) = word(b, 28) else { return false };
+    let (w, h) = (dims & 65535, dims >> 16);
+    let stride = match b[32] { 1 => 3, 2 | 3 => 4, _ => return false };
+    w > 0 && h > 0 && w.checked_mul(h).and_then(|n| n.checked_mul(stride)) == Some((b.len()-48) as u32)
+}
+
 fn decode(mut bytes: &[u8], out: &mut Series) -> Result<()> {
+    let mut pending = Series::new();
     let bad = "Invalid PFS1 series";
     if bytes.len() < 16 || &bytes[..4] != b"PFS1" {
         return Err(bad.into());
     }
-    let count = word(bytes, 4);
+    let count = word(bytes, 4).ok_or(bad)?;
     bytes = &bytes[16..];
     for _ in 0..count {
         if bytes.len() < 16 {
             return Err(bad.into());
         }
-        let hash = format!("{:016x}", wide(bytes, 0));
-        let n = word(bytes, 8) as usize;
+        let hash = format!("{:016x}", wide(bytes, 0).ok_or(bad)?);
+        let n = word(bytes, 8).ok_or(bad)? as usize;
         bytes = &bytes[16..];
         if n > bytes.len() / 16 {
             return Err(bad.into());
         }
-        let samples = (0..n)
-            .map(|i| std::array::from_fn(|k| f32::from_bits(word(bytes, 4 * (k * n + i)))))
-            .filter(|a: &Sample| a.iter().all(|v| v.is_finite()))
-            .collect();
-        out.insert(hash, samples);
+        let samples = buckets(bytes, n)?;
+        pending.insert(hash, samples);
         bytes = &bytes[16 * n..];
     }
+    if !bytes.is_empty() { return Err(bad.into()); }
+    out.extend(pending);
     Ok(())
 }
 fn decode_run_series(mut bytes: &[u8]) -> Result<BTreeMap<String, Vec<Sample>>> {
@@ -126,15 +155,15 @@ fn decode_run_series(mut bytes: &[u8]) -> Result<BTreeMap<String, Vec<Sample>>> 
     if bytes.len() < 16 || &bytes[..4] != b"PFS2" {
         return Err(bad.into());
     }
-    let count = word(bytes, 4);
+    let count = word(bytes, 4).ok_or(bad)?;
     bytes = &bytes[16..];
     let mut out = BTreeMap::new();
     for _ in 0..count {
         if bytes.len() < 16 {
             return Err(bad.into());
         }
-        let name_len = word(bytes, 0) as usize;
-        let n = word(bytes, 4) as usize;
+        let name_len = word(bytes, 0).ok_or(bad)? as usize;
+        let n = word(bytes, 4).ok_or(bad)? as usize;
         bytes = &bytes[16..];
         if name_len > bytes.len() {
             return Err(bad.into());
@@ -146,13 +175,11 @@ fn decode_run_series(mut bytes: &[u8]) -> Result<BTreeMap<String, Vec<Sample>>> 
         if n > bytes.len() / 16 {
             return Err(bad.into());
         }
-        let samples = (0..n)
-            .map(|i| std::array::from_fn(|k| f32::from_bits(word(bytes, 4 * (k * n + i)))))
-            .filter(|a: &Sample| a.iter().all(|v| v.is_finite()))
-            .collect();
+        let samples = buckets(bytes, n)?;
         out.insert(name, samples);
         bytes = &bytes[16 * n..];
     }
+    if !bytes.is_empty() { return Err(bad.into()); }
     Ok(out)
 }
 fn encode(s: &str) -> String {
@@ -255,7 +282,8 @@ impl Hub {
         if let Some(json) = post {
             write!(
                 s,
-                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                "Origin: http://{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                self.host,
                 json.len()
             )?;
         } else {
@@ -605,7 +633,10 @@ impl Hub {
                 data.experiments = v["experiments"].as_array().cloned().unwrap_or_default();
             }
             if tab == 4 {
-                data.frame = self.get(&format!("/api/eval/latest?run={hash}")).await?;
+                let frame = self.get(&format!("/api/eval/latest?run={hash}")).await?;
+                if valid_eval_frame(&frame) {
+                    data.frame = frame;
+                }
                 let rpath = format!(
                     "/api/report?run={}&hash={}",
                     encode(run_id),
@@ -925,6 +956,9 @@ mod tests {
         }
         let out = decode_run_series(&bytes).unwrap();
         assert_eq!(out["env/score"][1], [20., 2., 6., 4.]);
+        bytes.push(0);
+        assert!(decode_run_series(&bytes).is_err());
+        bytes.pop();
         for n in 0..bytes.len() {
             assert!(decode_run_series(&bytes[..n]).is_err());
         }
@@ -944,6 +978,13 @@ mod tests {
         assert_eq!(out["0000000000000011"][1], [2., 5., 9., 7.]);
         for n in 0..bytes.len() {
             assert!(decode(&bytes[..n], &mut out).is_err());
+        }
+        bytes.push(0);
+        assert!(decode(&bytes, &mut out).is_err());
+        bytes.pop();
+        for bad in [f32::NAN, f32::INFINITY, -1.] {
+            bytes[56..60].copy_from_slice(&bad.to_le_bytes());
+            assert!(decode(&bytes, &mut out).is_err());
         }
     }
 }

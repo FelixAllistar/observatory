@@ -158,6 +158,8 @@ pub struct Store {
     pub runs: Vec<Run>,
     pub by_hash: Map<str, u64>,
     pub sources: Map<str, str>,
+    pub records: u64 = 0,
+    pub ranges: Map<str, (u64, u64)> = Map.new(),
     pub segment: u32,
     pub offset: u64,
 }
@@ -184,7 +186,8 @@ pub fn Store.record_commit(mut s: Store, source: str, run_hash: str, n: u64) {
     if !source.is_empty() && !run_hash.is_empty() {
         s.sources.insert(source.clone(), run_hash.clone())
     }
-    let pos = s.offset + n + 8 + source.len()
+    s.records += 1
+    let pos = s.offset + n + 56 + source.len()
     if pos >= 1073741824 {
         s.segment += 1
         s.offset = 0
@@ -246,455 +249,370 @@ pub fn Store.ingest(mut s: Store, buf: [u8], source: str, cur_hash_in: str) -> (
     (pos, cur_hash)
 }
 
-/// Count valid complete PUF1 bytes in `buf` without mutating any store (used by SSH puller).
-pub fn Store.scan_valid_bytes(buf: [u8]) -> u64 {
-    let len = buf.len()
+pub enum ScanResult {
+    Complete { consumed: u64 },
+    NeedMore { consumed: u64, required: u64 },
+    Invalid { consumed: u64, reason: str },
+}
+
+pub fn Store.scan(buf: [u8]) -> ScanResult {
     let pos: u64 = 0
-    while pos + 16 <= len {
-        let magic = read_u32_le(buf, pos)
+    while pos < buf.len() {
+        if buf.len() - pos < 16 { return .NeedMore { consumed: pos, required: pos + 16 } }
         let kind = buf[pos + 4]
         let flags = buf[pos + 5]
         let aux = read_u16_le(buf, pos + 6)
-        let plen = read_u32_le(buf, pos + 8).to_u64()
-        if !validate_header(magic, kind, flags, aux, plen) || pos + 16 + plen > len {
-            break
+        let n = read_u32_le(buf, pos + 8).to_u64()
+        if !validate_header(read_u32_le(buf, pos), kind, flags, aux, n) {
+            return .Invalid { consumed: pos, reason: "invalid PUF1 header" }
         }
-        if !validate_payload(kind, buf, pos + 16, plen, flags, aux) {
-            break
+        if pos + 16 + n > buf.len() { return .NeedMore { consumed: pos, required: pos + 16 + n } }
+        if !validate_payload(kind, buf, pos + 16, n, flags, aux) {
+            return .Invalid { consumed: pos, reason: "invalid PUF1 payload" }
         }
-        pos += 16 + plen
+        pos += 16 + n
     }
-    pos
+    .Complete { consumed: pos }
 }
 
-priv fn replay_journal_slice(mut s: Store, data: [u8]) -> (u64, bool) {
-    let total = data.len()
-    let off: u64 = 0
-    let bad = false
-    while off + 8 <= total {
-        let k = read_u32_le(data, off).to_u64()
-        let n = read_u32_le(data, off + 4).to_u64()
-        if n == 0 || k + n > 2101248 || off + 8 + k + n > total {
-            bad = true
-            break
-        }
-        let src = utf8_lossy(data, off + 8, k)
-        let prev_hash = s.sources.lookup(src) ?? ""
-        let batch = data[off + 8 + k..off + 8 + k + n]
-        let (used, next_hash) = s.ingest(batch, src, prev_hash)
-        if used != n {
-            // Skip structurally valid orphaned continuation batches whose RUN_START
-            // was not present, instead of aborting replay or truncating the journal.
-            if used == 0 && prev_hash.is_empty() && Store.scan_valid_bytes(batch) == n {
-                off += 8 + k + n
-                continue
-            }
-            bad = true
-            break
-        }
-        if !src.is_empty() && !next_hash.is_empty() {
-            s.sources.insert(src.clone(), next_hash.clone())
-        }
-        off += 8 + k + n
-    }
-    (off, bad)
+@derive(std.Eq, Copy)
+pub enum RecoveryVerdict {
+    Clean,
+    IncompleteUncommittedTail,
+    CorruptCommittedRecord,
+    MissingSegment,
+    IoFailure,
 }
 
-priv fn reload_zst_archive(mut s: Store, zst_path: str) needs { std.sys.Fs } {
-    let fd_res = try std.sys.Fs.open(zst_path, .Read)
-    let .Ok(fd) = fd_res else { return }
-    let map_res = try std.sys.Fs.mmap_ro_fd(fd)
-    let _ = try std.sys.Fs.close(move fd)
-    let .Ok(rmap) = map_res else { return }
-    let data = rmap.view_of()
-    let total = data.len()
-    if total >= 4 && read_u32_le(data, 0) == MAGIC_PTZ1 {
-        let off: u64 = 4
-        while off + 8 <= total {
-            let raw_len = read_u32_le(data, off).to_u64()
-            let comp_len = read_u32_le(data, off + 4).to_u64()
-            if raw_len == 0 || comp_len == 0 || raw_len > 33554432 || off + 8 + comp_len > total {
-                break
-            }
-            let dec = try std.compress.zstd.decompress(data[off + 8..off + 8 + comp_len], raw_len + 64)
-            let .Ok(plain) = dec else { break }
-            let _ = replay_journal_slice(mut s, plain.view_of())
-            off += 8 + comp_len
-        }
-    }
-    let _ = try std.ReadMap.close(move rmap)
+pub enum CompactResult {
+    Ok { raw_in: u64, zst_out: u64, records: u64 },
+    NothingToCompact,
+    Err { msg: str },
 }
 
-priv fn flush_zst_chunk(out_fd: std.os.Fd, mut chunk: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
-    if chunk.is_empty() {
-        return 0
+pub fn source_range(ranges: Map<str, (u64, u64)>, src: str, data: [u8]) -> (u64, u64) {
+    if data[4] == 1 {
+        let end = 16 + read_u32_le(data, 8).to_u64()
+        let h = std.hash.blake3(data[0..end])
+        return (read_u64_le(h, 0), 0)
     }
-    let raw_len = chunk.len()
-    let comp = std.compress.zstd.compress(chunk.view_of())
-    let hdr = std.bytes.Bytes.with_capacity(8 + comp.len())
-    hdr.push_u32_le(raw_len.to_u32())
+    ranges.lookup(src) ?? (0, 0)
+}
+
+pub fn ptj_record(ordinal: u64, src: str, data: [u8], gen: u64, start: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(56 + src.len() + data.len())
+    b.push_str("PTJ2")
+    b.push_u16_le(2)
+    b.push_u16_le(56)
+    b.push_u64_le(ordinal)
+    b.push_u32_le(src.len().to_u32())
+    b.push_u32_le(data.len().to_u32())
+    b.push_u64_le(gen)
+    b.push_u64_le(start)
+    b.push_u64_le(start + data.len())
+    let payload = std.bytes.Bytes.new()
+    payload.push_str(src)
+    payload.push_bytes(data)
+    b.push_u32_le(std.hash.crc32c(payload.view_of()))
+    let crc = std.hash.crc32c(b.view_of())
+    b.push_u32_le(crc)
+    b.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn segment_numbers(base: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = std.path.file_name(base) catch { NotFound => fail std.sys.io(.Invalid, base) }
+    let entries = std.sys.Fs.list(parent_dir(base))?
+    let ids: Vec<u32> = Vec.new()
+    for e in entries {
+        if e.name == name {
+            ids.push(0)
+        } else if e.name.starts_with("$name.") {
+            let suf = e.name[name.len()+1..e.name.len()]
+            let n = std.num.parse_u64(suf) catch { std.Malformed { .. } => continue, std.Overflow { .. } => fail std.sys.io(.Invalid, base) }
+            if n == 0 || n > 4294967295 || "$n" != suf { fail std.sys.io(.Invalid, base) }
+            ids.push(n.to_u32())
+        } else { continue }
+        if e.kind != .File { fail std.sys.io(.Invalid, e.name) }
+    }
+    ids.sort()
+    ids
+}
+
+priv struct Rewrite {
+    enabled: bool = false,
+    remove: Set<str> = Set.new(),
+    ranges: Map<str, (u64, u64)> = Map.new(),
+    archive: std.bytes.Bytes = std.bytes.Bytes.new(),
+    chunk: std.bytes.Bytes = std.bytes.Bytes.new(),
+    records: u64 = 0,
+    first: u64 = 0,
+    raw: u64 = 0,
+    dropped: u64 = 0,
+}
+
+priv fn Rewrite.flush(mut w: Rewrite) {
+    if w.chunk.is_empty() { return }
+    let comp = std.compress.zstd.compress(w.chunk.view_of())
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_u64_le(w.first)
+    hdr.push_u32_le((w.records - w.first).to_u32())
+    hdr.push_u32_le(w.chunk.len().to_u32())
     hdr.push_u32_le(comp.len().to_u32())
-    hdr.push_bytes(comp.view_of())
-    let _ = try std.sys.Fs.write_all(out_fd, hdr.view_of())
-    chunk.clear()
-    hdr.len()
+    hdr.push_u32_le(std.hash.crc32c(w.chunk.view_of()))
+    hdr.push_u32_le(std.hash.crc32c(comp.view_of()))
+    w.archive.push_bytes(hdr.view_of())
+    w.archive.push_u32_le(std.hash.crc32c(hdr.view_of()))
+    w.archive.push_bytes(comp.view_of())
+    w.chunk.clear()
+    w.first = w.records
 }
 
-/// Compact raw `frames.log` (and rotated `.1`/`.2` segments) into Blood Zstd archive `frames.log.zst`.
-/// Returns `(raw_bytes_compacted, archive_total_bytes)`.
-pub fn compact_journal_zstd(base_path: str) -> (u64, u64) needs { std.sys.Fs } {
-    let zst_path = "$base_path.zst"
-    let tmp_path = "$base_path.zst.tmp"
-    let _ = try std.sys.Fs.remove(tmp_path)
-    let w_res = try std.sys.Fs.open(tmp_path, .Truncate)
-    let .Ok(wfd) = w_res else { return (0, 0) }
-
-    let magic_b = std.bytes.Bytes.with_capacity(4)
-    magic_b.push_u32_le(MAGIC_PTZ1)
-    let _ = try std.sys.Fs.write_all(wfd, magic_b.view_of())
-    let total_out: u64 = 4
-    let raw_in: u64 = 0
-
-    // 1. Copy existing valid PTZ1 blocks verbatim from prior archive
-    if (try std.sys.Fs.open(zst_path, .Read)) is .Ok(efd) {
-        if (try std.sys.Fs.mmap_ro_fd(efd)) is .Ok(ermap) {
-            let edata = ermap.view_of()
-            if edata.len() >= 4 && read_u32_le(edata, 0) == MAGIC_PTZ1 {
-                let eoff: u64 = 4
-                while eoff + 8 <= edata.len() {
-                    let rl = read_u32_le(edata, eoff).to_u64()
-                    let cl = read_u32_le(edata, eoff + 4).to_u64()
-                    if rl == 0 || cl == 0 || eoff + 8 + cl > edata.len() {
-                        break
-                    }
-                    let _ = try std.sys.Fs.write_all(wfd, edata[eoff..eoff + 8 + cl])
-                    total_out += 8 + cl
-                    eoff += 8 + cl
-                }
-            }
-            let _ = try std.ReadMap.close(move ermap)
-        }
-        let _ = try std.sys.Fs.close(move efd)
+priv fn Rewrite.emit(mut w: Rewrite, src: str, batch: [u8], orphan: bool) {
+    if w.chunk.len() + 56 + src.len() + batch.len() > 4194304 { w.flush() }
+    if orphan {
+        // Preserve a legacy orphan verbatim. PTJ2 never permits missing context.
+        w.chunk.push_u32_le(src.len().to_u32())
+        w.chunk.push_u32_le(batch.len().to_u32())
+        w.chunk.push_str(src)
+        w.chunk.push_bytes(batch)
+    } else {
+        let (gen, start) = source_range(w.ranges, src, batch)
+        let rec = ptj_record(w.records, src, batch, gen, start)
+        w.chunk.push_bytes(rec.view_of())
+        w.ranges.insert(src.clone(), (gen, start + batch.len()))
     }
-
-    // 2. Stream valid records from frames.log (and rotated .1, .2, ...) in 4 MiB Zstd blocks
-    let chunk = std.bytes.Bytes.with_capacity(4194304 + 65536)
-    let seg: u32 = 0
-    let seg_paths: Vec<str> = Vec.new()
-    loop {
-        let sp = if seg == 0 { base_path.clone() } else { "$base_path.$seg" }
-        let fd_res = try std.sys.Fs.open(sp, .Read)
-        let .Ok(fd) = fd_res else { break }
-        let map_res = try std.sys.Fs.mmap_ro_fd(fd)
-        let _ = try std.sys.Fs.close(move fd)
-        let .Ok(rmap) = map_res else { break }
-        let data = rmap.view_of()
-        let total = data.len()
-        let off: u64 = 0
-        while off + 8 <= total {
-            let k = read_u32_le(data, off).to_u64()
-            let n = read_u32_le(data, off + 4).to_u64()
-            if n == 0 || k + n > 2101248 || off + 8 + k + n > total {
-                break
-            }
-            let rec_len = 8 + k + n
-            if chunk.len() + rec_len > 4194304 && !chunk.is_empty() {
-                total_out += flush_zst_chunk(wfd, mut chunk)
-            }
-            chunk.push_bytes(data[off..off + rec_len])
-            raw_in += rec_len
-            off += rec_len
-        }
-        let _ = try std.ReadMap.close(move rmap)
-        seg_paths.push(sp)
-        seg += 1
-    }
-    total_out += flush_zst_chunk(wfd, mut chunk)
-    let _ = try std.sys.Fs.close(move wfd)
-
-    if raw_in == 0 && total_out == 4 {
-        let _ = try std.sys.Fs.remove(tmp_path)
-        return (0, 0)
-    }
-    let _ = try std.sys.Fs.rename(tmp_path, zst_path)
-    // Reset active frames.log to empty and remove compacted rotated segments
-    if (try std.sys.Fs.open(base_path, .Truncate)) is .Ok(zfd) {
-        let _ = try std.sys.Fs.close(move zfd)
-    }
-    for i in 1..seg_paths.len() {
-        let _ = try std.sys.Fs.remove(seg_paths[i])
-    }
-    (raw_in, total_out)
+    w.records += 1
 }
 
-priv fn scan_record_sources(data: [u8], mut src_info: Map<str, (str, str)>) {
-    let total = data.len()
-    let off: u64 = 0
-    while off + 8 <= total {
-        let k = read_u32_le(data, off).to_u64()
-        let n = read_u32_le(data, off + 4).to_u64()
-        if n == 0 || k + n > 2101248 || off + 8 + k + n > total {
-            break
-        }
-        let src = utf8_lossy(data, off + 8, k)
-        let batch = data[off + 8 + k..off + 8 + k + n]
-        let bo: u64 = 0
-        while bo + 16 <= n {
-            let magic = read_u32_le(batch, bo)
-            let kind = batch[bo + 4]
-            let plen = read_u32_le(batch, bo + 8).to_u64()
-            if magic != MAGIC_PUF1 || bo + 16 + plen > n {
-                break
+priv fn Rewrite.filter(mut w: Rewrite, src: str, batch: [u8], previous: str) {
+    let hash = previous.clone()
+    let pos: u64 = 0
+    let from: u64 = 0
+    while pos < batch.len() {
+        if batch[pos + 4] == 1 {
+            if pos > from {
+                if w.remove.contains(hash) { w.dropped += 1 }
+                else { w.emit(src, batch[from..pos], hash.is_empty()) }
             }
-            if kind == 1 && plen >= 24 {
-                let rhex = hex_encode(batch, bo + 16, 8)
-                let elen = read_u16_le(batch, bo + 32).to_u64()
-                let rlen = read_u16_le(batch, bo + 34).to_u64()
-                if 24 + elen + rlen <= plen {
-                    let rid = utf8_lossy(batch, bo + 40 + elen, rlen)
-                    src_info.insert(src.clone(), (rhex, rid))
-                }
-            }
-            bo += 16 + plen
+            from = pos
+            hash = hex_encode(batch, pos + 16, 8)
         }
-        off += 8 + k + n
+        pos += 16 + read_u32_le(batch, pos + 8).to_u64()
     }
+    if w.remove.contains(hash) { w.dropped += 1 }
+    else { w.emit(src, batch[from..pos], hash.is_empty()) }
 }
 
-priv fn filter_journal_slice(
-    data: [u8],
-    drop_srcs: Set<str>,
-    mut out: std.bytes.Bytes,
-) -> (u64, u64) {
-    let total = data.len()
-    let off: u64 = 0
-    let kept: u64 = 0
-    let dropped: u64 = 0
-    while off + 8 <= total {
-        let k = read_u32_le(data, off).to_u64()
-        let n = read_u32_le(data, off + 4).to_u64()
-        if n == 0 || k + n > 2101248 || off + 8 + k + n > total {
-            break
+priv fn replay_records(mut s: Store, data: [u8], mut w: Rewrite) -> RecoveryVerdict {
+    let p: u64 = 0
+    while p < data.len() {
+        s.offset = p
+        if data.len() - p < 8 { return .IncompleteUncommittedTail }
+        let v2 = read_u32_le(data, p) == 0x324a5450
+        let hdr: u64 = if v2 { 56 } else { 8 }
+        if v2 {
+            if read_u16_le(data,p+4) != 2 || read_u16_le(data,p+6) != 56 { return .CorruptCommittedRecord }
+            if data.len() - p < hdr { return .IncompleteUncommittedTail }
+            if std.hash.crc32c(data[p..p+52]) != read_u32_le(data,p+52) || read_u64_le(data,p+8) != s.records {
+                return .CorruptCommittedRecord
+            }
         }
-        let src = utf8_lossy(data, off + 8, k)
-        let rec_len = 8 + k + n
-        if drop_srcs.contains(src) {
-            dropped += 1
-        } else {
-            out.push_bytes(data[off..off + rec_len])
-            kept += 1
+        let lens = if v2 { p+16 } else { p }
+        let k = read_u32_le(data,lens).to_u64()
+        let n = read_u32_le(data,lens+4).to_u64()
+        if k > 4096 || n == 0 || n > 4194304 { return .CorruptCommittedRecord }
+        let end = p + hdr + k + n
+        if end > data.len() { return .IncompleteUncommittedTail }
+        if v2 && std.hash.crc32c(data[p+hdr..end]) != read_u32_le(data,p+48) { return .CorruptCommittedRecord }
+        let src = std.text.from_utf8_slice(data[p+hdr..p+hdr+k]) catch { std.Malformed { .. } => return .CorruptCommittedRecord }
+        let batch = data[p+hdr+k..end]
+        if !(Store.scan(batch) is .Complete { .. }) { return .CorruptCommittedRecord }
+        let prev = s.sources.lookup(src) ?? ""
+        let (gen, start) = source_range(s.ranges, src, batch)
+        if v2 && (read_u64_le(data,p+24) != gen || read_u64_le(data,p+32) != start || read_u64_le(data,p+40) != start+n) {
+            return .CorruptCommittedRecord
         }
-        off += rec_len
+        let skip: u64 = 0
+        if prev.is_empty() && batch[4] != 1 {
+            if v2 { return .CorruptCommittedRecord }
+            while skip < n && batch[skip+4] != 1 { skip += 16 + read_u32_le(batch, skip+8).to_u64() }
+        }
+        if w.enabled {
+            if w.remove.is_empty() { w.emit(src, batch, skip > 0) }
+            else { w.filter(src, batch, prev) }
+        }
+        if skip < n {
+            let (used, next) = s.ingest(batch[skip..n], src, prev)
+            if used != n - skip { return .CorruptCommittedRecord }
+            s.sources.insert(src.clone(), next)
+        }
+        s.ranges.insert(src, (gen, start+n))
+        s.records += 1
+        p = end
     }
-    (kept, dropped)
+    s.offset = p
+    .Clean
 }
 
-/// Safely remove matching runs from both uncompressed journal segments (`frames.log`, `frames.log.1`, ...)
-/// and the Zstd archive (`frames.log.zst`) without shell globbing. Never overwrites unparsed files,
-/// creates `.bak` backups before atomic replacement, and touches zero files when nothing matches.
-/// Returns `(matched_sources, dropped_records, kept_records)`.
-pub fn delete_runs_from_journal(base_path: str, clear_demo: bool, target: str) -> (u64, u64, u64) needs { std.sys.Fs } {
-    let src_info: Map<str, (str, str)> = Map.new()
-    let zst_path = "$base_path.zst"
-    let zst_srcs: Map<str, (str, str)> = Map.new()
-
-    // Pass 1a: scan PTZ1 compressed archive
-    if (try std.sys.Fs.open(zst_path, .Read)) is .Ok(zfd) {
-        if (try std.sys.Fs.mmap_ro_fd(zfd)) is .Ok(zmap) {
-            let zdata = zmap.view_of()
-            if zdata.len() >= 4 && read_u32_le(zdata, 0) == MAGIC_PTZ1 {
-                let off: u64 = 4
-                while off + 8 <= zdata.len() {
-                    let rl = read_u32_le(zdata, off).to_u64()
-                    let cl = read_u32_le(zdata, off + 4).to_u64()
-                    if rl == 0 || cl == 0 || rl > 33554432 || off + 8 + cl > zdata.len() {
-                        break
-                    }
-                    if (try std.compress.zstd.decompress(zdata[off + 8..off + 8 + cl], rl + 64)) is .Ok(plain) {
-                        scan_record_sources(plain.view_of(), mut zst_srcs)
-                    }
-                    off += 8 + cl
-                }
-            }
-            let _ = try std.ReadMap.close(move zmap)
-        }
-        let _ = try std.sys.Fs.close(move zfd)
+priv fn replay_archive(mut s: Store, data: [u8], mut w: Rewrite) -> bool {
+    if data.len() < 4 { return false }
+    let v2 = read_u32_le(data,0) == 0x325a5450
+    let p: u64 = 4
+    let expected: u64 = 0
+    if v2 {
+        if data.len() < 20 || read_u32_le(data,4) != 2 || std.hash.crc32c(data[0..16]) != read_u32_le(data,16) { return false }
+        expected = read_u64_le(data,8)
+        p = 20
+    } else if read_u32_le(data,0) != MAGIC_PTZ1 { return false }
+    while p < data.len() {
+        let hdr: u64 = if v2 { 32 } else { 8 }
+        if data.len()-p < hdr { return false }
+        let at = if v2 { p+12 } else { p }
+        let raw = read_u32_le(data,at).to_u64()
+        let size = read_u32_le(data,at+4).to_u64()
+        if raw == 0 || raw > 33554432 || size == 0 || size > 34603008 || p+hdr+size > data.len() { return false }
+        let block = data[p+hdr..p+hdr+size]
+        let first = s.records
+        if v2 && (std.hash.crc32c(data[p..p+28]) != read_u32_le(data,p+28) || read_u64_le(data,p) != first || std.hash.crc32c(block) != read_u32_le(data,p+24)) { return false }
+        let .Ok(bytes) = try std.compress.zstd.decompress(block, raw) else { return false }
+        if bytes.len() != raw || (v2 && std.hash.crc32c(bytes.view_of()) != read_u32_le(data,p+20)) { return false }
+        if replay_records(mut s, bytes.view_of(), mut w) != .Clean { return false }
+        if v2 && s.records - first != read_u32_le(data,p+8).to_u64() { return false }
+        p += hdr + size
     }
-    let zks = zst_srcs.keys_view()
-    for i in 0..zks.len() {
-        let k = zks[i]
-        if zst_srcs.lookup(k) is .Some(v) {
-            src_info.insert(k.clone(), v)
-        }
-    }
-
-    // Pass 1b: scan exact uncompressed segments frames.log, frames.log.1, ...
-    let seg_paths: Vec<str> = Vec.new()
-    let seg: u32 = 0
-    loop {
-        let sp = if seg == 0 { base_path.clone() } else { "$base_path.$seg" }
-        let fd_res = try std.sys.Fs.open(sp, .Read)
-        let .Ok(fd) = fd_res else { break }
-        let map_res = try std.sys.Fs.mmap_ro_fd(fd)
-        let _ = try std.sys.Fs.close(move fd)
-        let .Ok(rmap) = map_res else { break }
-        scan_record_sources(rmap.view_of(), mut src_info)
-        let _ = try std.ReadMap.close(move rmap)
-        seg_paths.push(sp)
-        seg += 1
-    }
-
-    let drop_srcs: Set<str> = Set.new()
-    let all_keys = src_info.keys_view()
-    for i in 0..all_keys.len() {
-        let src = all_keys[i]
-        let .Some((rhex, rid)) = src_info.lookup(src) else { continue }
-        let matched = if clear_demo {
-            rhex.starts_with("5e7a")
-        } else {
-            !target.is_empty() && (target == rhex || rid.contains(target) || rhex.contains(target))
-        }
-        if matched {
-            let _ = drop_srcs.insert(src.clone())
-        }
-    }
-    if drop_srcs.is_empty() {
-        return (0, 0, 0)
-    }
-
-    let kept_total: u64 = 0
-    let dropped_total: u64 = 0
-
-    // Pass 2a: rewrite PTZ1 archive ONLY if at least one matching source is in the archive
-    let zst_has_match = false
-    for i in 0..zks.len() {
-        if drop_srcs.contains(zks[i]) {
-            zst_has_match = true
-            break
-        }
-    }
-    if zst_has_match {
-        let tmp_zst = "$zst_path.tmp"
-        let _ = try std.sys.Fs.remove(tmp_zst)
-        if (try std.sys.Fs.open(tmp_zst, .Truncate)) is .Ok(wfd) {
-            let magic_b = std.bytes.Bytes.with_capacity(4)
-            magic_b.push_u32_le(MAGIC_PTZ1)
-            let _ = try std.sys.Fs.write_all(wfd, magic_b.view_of())
-            let chunk = std.bytes.Bytes.with_capacity(4194304 + 65536)
-            let z_kept: u64 = 0
-            let z_dropped: u64 = 0
-            let z_ok = true
-            if (try std.sys.Fs.open(zst_path, .Read)) is .Ok(zfd) {
-                if (try std.sys.Fs.mmap_ro_fd(zfd)) is .Ok(zmap) {
-                    let zdata = zmap.view_of()
-                    if zdata.len() >= 4 && read_u32_le(zdata, 0) == MAGIC_PTZ1 {
-                        let off: u64 = 4
-                        while off + 8 <= zdata.len() {
-                            let rl = read_u32_le(zdata, off).to_u64()
-                            let cl = read_u32_le(zdata, off + 4).to_u64()
-                            if rl == 0 || cl == 0 || rl > 33554432 || off + 8 + cl > zdata.len() {
-                                z_ok = false
-                                break
-                            }
-                            let dec = try std.compress.zstd.decompress(zdata[off + 8..off + 8 + cl], rl + 64)
-                            let .Ok(plain) = dec else {
-                                z_ok = false
-                                break
-                            }
-                            let (fk, fd_n) = filter_journal_slice(plain.view_of(), drop_srcs, mut chunk)
-                            z_kept += fk
-                            z_dropped += fd_n
-                            if chunk.len() >= 4194304 {
-                                let _ = flush_zst_chunk(wfd, mut chunk)
-                            }
-                            off += 8 + cl
-                        }
-                    } else {
-                        z_ok = false
-                    }
-                    let _ = try std.ReadMap.close(move zmap)
-                } else {
-                    z_ok = false
-                }
-                let _ = try std.sys.Fs.close(move zfd)
-            } else {
-                z_ok = false
-            }
-            let _ = flush_zst_chunk(wfd, mut chunk)
-            let _ = try std.sys.Fs.close(move wfd)
-            if z_ok && z_dropped > 0 {
-                let _ = try std.sys.Fs.copy_file(zst_path, "$zst_path.bak")
-                let _ = try std.sys.Fs.rename(tmp_zst, zst_path)
-                kept_total += z_kept
-                dropped_total += z_dropped
-            } else {
-                let _ = try std.sys.Fs.remove(tmp_zst)
-            }
-        }
-    }
-
-    // Pass 2b: rewrite uncompressed segments that contain dropped sources
-    for i in 0..seg_paths.len() {
-        let sp = seg_paths[i]
-        let fd_res = try std.sys.Fs.open(sp, .Read)
-        let .Ok(fd) = fd_res else { continue }
-        let map_res = try std.sys.Fs.mmap_ro_fd(fd)
-        let _ = try std.sys.Fs.close(move fd)
-        let .Ok(rmap) = map_res else { continue }
-        let data = rmap.view_of()
-        let out = std.bytes.Bytes.with_capacity(data.len())
-        let (fk, fd_n) = filter_journal_slice(data, drop_srcs, mut out)
-        let _ = try std.ReadMap.close(move rmap)
-        if fd_n == 0 {
-            kept_total += fk
-            continue
-        }
-        let _ = try std.sys.Fs.copy_file(sp, "$sp.bak")
-        let _ = try std.sys.Fs.write(sp, std.bytes.Bytes.into_vec(move out))
-        kept_total += fk
-        dropped_total += fd_n
-    }
-
-    (drop_srcs.len(), dropped_total, kept_total)
+    !v2 || expected == s.records
 }
 
-/// Zero-copy mmap replay of Zstd archive `frames.log.zst` + live `frames.log` (and rotated segments).
-pub fn Store.reload_journal(mut s: Store, base_path: str) needs { std.sys.Fs } {
-    reload_zst_archive(mut s, "$base_path.zst")
-    loop {
-        let path = s.segment_path(base_path)
-        let fd_res = try std.sys.Fs.open(path, .Read)
-        let .Ok(fd) = fd_res else { break }
-        let map_res = try std.sys.Fs.mmap_ro_fd(fd)
-        let _ = try std.sys.Fs.close(move fd)
-        let .Ok(rmap) = map_res else { break }
-        let data = rmap.view_of()
-        let total = data.len()
-        let (off, bad) = replay_journal_slice(mut s, data)
-        let _ = try std.ReadMap.close(move rmap)
-        if bad && off < total {
-            // Only trim a single torn tail record at EOF; never zero a journal from off == 0
-            // or discard more than one max-sized record. Preserve untouched and rotate instead.
-            if off > 0 && (total - off) <= 2101256 {
-                if (try std.sys.Fs.open(path, .ReadWrite)) is .Ok(wfd) {
-                    let _ = try std.sys.Fs.truncate(wfd, off)
-                    let _ = try std.sys.Fs.close(move wfd)
-                }
-                s.offset = off
-                break
-            }
-            s.segment += 1
-            s.offset = 0
-            continue
-        }
-        if off >= 1073741824 {
-            s.segment += 1
-            s.offset = 0
-        } else {
-            s.offset = off
-            break
+priv fn replay_all(mut s: Store, base: str, mut w: Rewrite) -> RecoveryVerdict needs { std.sys.Fs } {
+    let .Ok(ids) = try segment_numbers(base) else { return .IoFailure }
+    for i in 0..ids.len() { if ids[i].to_u64() != i { return .MissingSegment } }
+    if std.sys.Fs.exists("$base.zst") catch { std.sys.IoError { .. } => return .IoFailure } {
+        let .Ok(arc) = try std.sys.Fs.read("$base.zst") else { return .IoFailure }
+        if !replay_archive(mut s, arc.view_of(), mut w) { return .CorruptCommittedRecord }
+    }
+    s.offset = 0
+    for i in 0..ids.len() {
+        s.segment = ids[i]
+        let .Ok(raw) = try std.sys.Fs.read(s.segment_path(base)) else { return .IoFailure }
+        w.raw += raw.len()
+        let verdict = replay_records(mut s, raw.view_of(), mut w)
+        if verdict != .Clean {
+            if verdict == .IncompleteUncommittedTail && i+1 < ids.len() { return .CorruptCommittedRecord }
+            return verdict
         }
     }
+    if s.offset >= 1073741824 { s.segment += 1; s.offset = 0 }
+    .Clean
+}
+
+pub fn Store.reload_journal_strict(mut s: Store, base_path: str) -> RecoveryVerdict needs { std.sys.Fs } {
+    let next = Store.new()
+    let w = Rewrite {}
+    let verdict = replay_all(mut next, base_path, mut w)
+    if verdict == .Clean || verdict == .IncompleteUncommittedTail { s = move next }
+    verdict
+}
+
+pub fn store_invariants(st: Store) -> bool {
+    for r in st.runs {
+        if r.steps.len() != r.uptimes.len() || r.epochs.len() != r.steps.len() { return false }
+        for i in 0..r.cols.len() {
+            if r.cols[i].vals.len() != r.steps.len() { return false }
+            for x in r.cols[i].vals {
+                if x == x && !std.f32.is_finite(x) { return false }
+            }
+            let bs = downsample_col(r, i, "steps", 4096, std.f32.NEG_INFINITY, std.f32.INFINITY)
+            for b in bs {
+                if !(b.lo <= b.mean && b.mean <= b.hi) { return false }
+            }
+        }
+    }
+    true
+}
+
+// The durable intent precedes the single publication rename. No writer may
+// open a new live segment until cleanup has completed, including after a crash.
+pub fn finish_publication(base: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let marker = "$base.publish"
+    let .Some(expected) = optional_text(marker)? else { return }
+    if !std.sys.Fs.exists("$base.stage")? {
+        let bytes = std.sys.Fs.read("$base.zst")?
+        if digest(bytes.view_of()) != expected { fail std.sys.io(.Invalid, marker) }
+        sync_parent(base)?
+        let ids = segment_numbers(base)?
+        let i = ids.len()
+        while i > 0 {
+            i -= 1
+            let path = if ids[i] == 0 { base.clone() } else { "$base.${ids[i]}" }
+            std.sys.Fs.remove(path)?
+        }
+        sync_parent(base)?
+    }
+    std.sys.Fs.remove(marker)?
+    sync_parent(base)?
+}
+
+priv fn rewrite_history(base: str, remove: Set<str>) -> CompactResult needs { std.sys.Fs } {
+    let original = Store.new()
+    let w = Rewrite { enabled: true, remove: remove.clone() }
+    if replay_all(mut original, base, mut w) != .Clean || !store_invariants(original) {
+        return .Err { msg: "source replay or invariants failed" }
+    }
+    if w.raw == 0 && remove.is_empty() { return .NothingToCompact }
+    w.flush()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("PTZ2")
+    bytes.push_u32_le(2)
+    bytes.push_u64_le(w.records)
+    let crc = std.hash.crc32c(bytes.view_of())
+    bytes.push_u32_le(crc)
+    bytes.push_bytes(w.archive.view_of())
+    let stage = "$base.stage"
+    if (try std.sys.Fs.write_durable(stage, bytes.view_of(), .Stable)).is_err() { return .Err { msg: "archive write failed" } }
+    let .Ok(check) = try std.sys.Fs.read(stage) else { return .Err { msg: "cannot reopen archive" } }
+    let verified = Store.new()
+    let noop = Rewrite {}
+    let hash = digest(bytes.view_of())
+    if hash != digest(check.view_of()) || !replay_archive(mut verified, check.view_of(), mut noop)
+        || verified.records != w.records || !store_invariants(verified)
+        || logical_store_digest(verified) != digest_except(original, remove) {
+        return .Err { msg: "archive verification failed" }
+    }
+    if (try std.sys.Fs.write("$base.publish", std.bytes.of_str(hash))).is_err()
+        || (try std.sys.Fs.rename(stage, "$base.zst")).is_err()
+        || (try finish_publication(base)).is_err() {
+        return .Err { msg: "publication incomplete; recover under lock" }
+    }
+    .Ok { raw_in: w.raw, zst_out: bytes.len(), records: w.records }
+}
+
+pub fn compact_journal_zstd(base: str) -> CompactResult needs { std.sys.Fs } {
+    if (try finish_publication(base)).is_err() { return .Err { msg: "pending publication" } }
+    rewrite_history(base, Set.new())
+}
+
+pub fn demo_identity(hash: str, rid: str, host: str) -> bool {
+    (hash.starts_with("5e7a") || hash.ends_with("7a5e")) && rid.starts_with("demo_run_") && host == "demo-box"
+}
+
+pub fn delete_runs_from_journal(base: str, demo: bool, target: str) -> CompactResult needs { std.sys.Fs } {
+    if (try finish_publication(base)).is_err() { return .Err { msg: "pending publication" } }
+    let s = Store.new()
+    if s.reload_journal_strict(base) != .Clean { return .Err { msg: "journal replay failed" } }
+    let remove: Set<str> = Set.new()
+    for r in s.runs {
+        let meta = std.bytes.of_str("{${r.meta_json}}")
+        let rid = json_str_field(meta.view_of(), "run_id")
+        if demo {
+            if demo_identity(r.hash, rid, json_str_field(meta.view_of(), "host")) { let _ = remove.insert(r.hash.clone()) }
+        } else if !target.is_empty() && (r.hash.starts_with(target) || rid.contains(target)) {
+            let _ = remove.insert(r.hash.clone())
+        }
+    }
+    if remove.is_empty() { return .NothingToCompact }
+    if !demo && remove.len() != 1 { return .Err { msg: "ambiguous run selector" } }
+    rewrite_history(base, remove)
 }
 
 pub fn Store.describe_runs_json(s: Store) -> Vec<u8> {
@@ -1313,11 +1231,9 @@ test "zstd journal compact and reload" {
         rec.push_bytes(puf.view_of())
         let _ = try std.sys.Fs.write(log_path, std.bytes.Bytes.into_vec(move rec))
 
-        let (raw_in, zst_out) = compact_journal_zstd(log_path)
-        assert raw_in > 0
-        assert zst_out > 4
+        assert compact_journal_zstd(log_path) is .Ok { .. }
         let st = Store.new()
-        st.reload_journal(log_path)
+        assert st.reload_journal_strict(log_path) == .Clean
         assert st.runs.len() == 1
         assert st.runs[0].hash == "000000000000002a"
         let _ = try td.close()
@@ -1378,7 +1294,7 @@ test "reload skips orphaned continuation record without truncating journal" {
         let _ = try std.sys.Fs.write(log_path, std.bytes.Bytes.into_vec(move rec))
 
         let st = Store.new()
-        st.reload_journal(log_path)
+        assert st.reload_journal_strict(log_path) == .Clean
         assert st.runs.len() == 1
         assert st.runs[0].hash == "0000000000000063"
         let after = std.sys.Fs.read(log_path) catch { std.sys.IoError { .. } => Vec.new() }
@@ -1397,9 +1313,9 @@ test "reload never truncates corrupt record at offset zero" {
         let _ = try std.sys.Fs.write(log_path, junk)
 
         let st = Store.new()
-        st.reload_journal(log_path)
+        assert st.reload_journal_strict(log_path) == .CorruptCommittedRecord
         assert st.runs.len() == 0
-        assert st.segment == 1
+        assert st.segment == 0
         assert st.offset == 0
         let after = std.sys.Fs.read(log_path) catch { std.sys.IoError { .. } => Vec.new() }
         assert after.len() == junk_len
@@ -1451,27 +1367,35 @@ test "delete_runs_from_journal preserves zstd archive and remaining runs" {
         test_push_rec(mut rec, "box1|keep.puf", b1)
         test_push_rec(mut rec, "box1|drop.puf", b2)
         let _ = try std.sys.Fs.write(log_path, std.bytes.Bytes.into_vec(move rec))
-        let (raw_in, zst_out) = compact_journal_zstd(log_path)
-        assert raw_in > 0 && zst_out > 4
+        assert compact_journal_zstd(log_path) is .Ok { .. }
 
         let rec2 = std.bytes.Bytes.new()
         test_push_rec(mut rec2, "box2|live.puf", b3)
         let _ = try std.sys.Fs.write(log_path, std.bytes.Bytes.into_vec(move rec2))
 
         // Non-matching delete touches nothing
-        let (m0, d0, k0) = delete_runs_from_journal(log_path, false, "nonexistent_xyz")
-        assert m0 == 0 && d0 == 0 && k0 == 0
+        assert delete_runs_from_journal(log_path, false, "nonexistent_xyz") is .NothingToCompact
 
         // Delete run_drop from archive while preserving run_keep (archive) and run_live (uncompressed)
-        let (m1, d1, k1) = delete_runs_from_journal(log_path, false, "run_drop")
-        assert m1 == 1 && d1 == 1 && k1 == 2
+        assert delete_runs_from_journal(log_path, false, "run_drop") is .Ok { records: 2, .. }
 
         let st = Store.new()
-        st.reload_journal(log_path)
+        assert st.reload_journal_strict(log_path) == .Clean
         assert st.runs.len() == 2
         let has_keep = st.runs[0].meta_json.contains("run_keep") || st.runs[1].meta_json.contains("run_keep")
         let has_live = st.runs[0].meta_json.contains("run_live") || st.runs[1].meta_json.contains("run_live")
         assert has_keep && has_live
         let _ = try td.close()
     }
+}
+
+pub fn recover_store(mut s: Store, base: str) -> bool needs { std.sys.Fs } {
+    if (try finish_publication(base)).is_err() { return false }
+    let v = s.reload_journal_strict(base)
+    if v != .IncompleteUncommittedTail { return v == .Clean }
+    // Only a suffix shorter than the smallest record header is unambiguous.
+    let path = s.segment_path(base)
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return false }
+    if bytes.len() < s.offset || bytes.len()-s.offset >= 8 { return false }
+    (try std.sys.Fs.write_durable(path,bytes.view_of()[0..s.offset],.Stable)).is_ok()
 }

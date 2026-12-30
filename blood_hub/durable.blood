@@ -1,0 +1,99 @@
+namespace blood_hub
+
+pub fn lock_store(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock_path("$dir/.puffertel.lock", .Exclusive)?
+}
+
+pub fn parent_dir(path: str) -> str {
+    let dir = std.path.parent(path) catch { NotFound => "." }
+    if dir.is_empty() { "." } else { dir }
+}
+
+pub fn sync_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_dir(path)))?
+}
+
+pub fn replace_file(path: str, data: Vec<u8>, private_file: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if private_file {
+        std.sys.Fs.write(path, data)?
+    } else {
+        std.sys.Fs.write_durable(path, data.view_of(), .Stable)?
+    }
+}
+
+pub fn optional_text(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path),
+        e => fail e,
+    }
+    .Some(txt)
+}
+
+pub fn digest(data: [u8]) -> str {
+    let h = std.hash.blake3(data)
+    let out = std.bytes.Bytes.with_capacity(64)
+    let digits = "0123456789abcdef"
+    for i in 0..32 {
+        out.push_byte(digits.byte((h[i] >> 4).to_u64()))
+        out.push_byte(digits.byte((h[i] & 15).to_u64()))
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn field_bytes(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn float_bits(v: f32) -> u32 {
+    if v != v { NAN_BITS } else { std.f32.to_bits(v) }
+}
+
+pub fn logical_store_digest(st: Store) -> str {
+    digest_except(st, Set.new())
+}
+
+pub fn digest_except(st: Store, removed: Set<str>) -> str {
+    let hashes: Vec<str> = Vec.new()
+    for r in st.runs {
+        if !removed.contains(r.hash) { hashes.push(r.hash.clone()) }
+    }
+    hashes.sort()
+    let all = std.bytes.Bytes.new()
+    for h in hashes {
+        let .Some(idx) = st.by_hash.lookup(h) else { return "" }
+        let r = st.runs[idx]
+        let b = std.bytes.Bytes.new()
+        field_bytes(mut b, h)
+        field_bytes(mut b, r.meta_json)
+        b.push_u64_le(r.steps.len())
+        for x in r.steps { b.push_u64_le(x) }
+        for x in r.uptimes { b.push_u32_le(float_bits(x)) }
+        for x in r.epochs { b.push_u32_le(x) }
+        b.push_u64_le(r.cols.len())
+        for col in r.cols {
+            field_bytes(mut b, col.name)
+            b.push_u32_le(col.id)
+            for v in col.vals { b.push_u32_le(float_bits(v)) }
+        }
+        b.push_u64_le(r.checkpoints.len())
+        for cp in r.checkpoints { field_bytes(mut b, cp.json) }
+        b.push_byte(if r.ended { 1 } else { 0 })
+        b.push_u32_le(r.exit_reason)
+        b.push_u32_le(float_bits(r.final_score))
+        b.push_u64_le(r.latest_steps)
+        b.push_u32_le(float_bits(r.latest_uptime))
+        b.push_u32_le(r.latest_epoch)
+        b.push_u32_le(r.seq)
+        b.push_u32_le(r.drops)
+        b.push_bytes(r.eval_frame.view_of())
+        all.push_str(digest(b.view_of()))
+    }
+    digest(all.view_of())
+}
+
+test "CRC32C Castagnoli and BLAKE3 vectors" {
+    assert std.hash.crc32c(std.bytes.of_str("123456789").view_of()) == 0xe3069283
+    assert digest(std.bytes.of_str("").view_of()) == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+}

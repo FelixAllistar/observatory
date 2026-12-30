@@ -1,0 +1,836 @@
+namespace blood_hub
+
+pub struct BackupFileEntry {
+    pub path: str,
+    pub bytes: u64,
+    pub blake3: str,
+}
+
+pub struct BackupSummary {
+    pub snapshot_id: str,
+    pub path: str,
+    pub reason: str,
+    pub created_unix: u64,
+    pub run_count: u64,
+    pub record_count: u64,
+    pub total_bytes: u64,
+    pub logical_digest: str,
+}
+
+pub struct BackupVerifyReport {
+    pub snapshot_id: str,
+    pub run_count: u64,
+    pub record_count: u64,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    pub logical_digest: str,
+}
+
+priv fn copy_and_hash(src: str, dst: str, rel: str, mut files: Vec<BackupFileEntry>) -> Result<u64, str> needs { std.sys.Fs } {
+    let .Ok(raw) = try std.sys.Fs.read(src) else { return .Err("Failed reading source file: $src") }
+    let src_hash = digest(raw.view_of())
+    let pdir = parent_dir(dst)
+    if (try std.sys.Fs.make_dir_all(pdir)).is_err() { return .Err("Failed creating dir: $pdir") }
+    if (try std.sys.Fs.write_durable(dst, raw.view_of(), .Stable)).is_err() { return .Err("Failed writing backup file: $dst") }
+    let .Ok(check) = try std.sys.Fs.read(dst) else { return .Err("Failed reopening backup file: $dst") }
+    if check.len() != raw.len() || digest(check.view_of()) != src_hash {
+        return .Err("Backup read-back digest mismatch for $rel")
+    }
+    files.push(BackupFileEntry { path: rel.clone(), bytes: raw.len(), blake3: src_hash })
+    .Ok(raw.len())
+}
+
+priv fn copy_dir_files(src_dir: str, dst_dir: str, rel_prefix: str, mut files: Vec<BackupFileEntry>) -> Result<u64, str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(src_dir) catch { std.sys.IoError { .. } => return .Err("Failed checking $src_dir") }) {
+        return .Ok(0)
+    }
+    let .Ok(entries) = try std.sys.Fs.list(src_dir) else { return .Err("Failed listing $src_dir") }
+    entries.sort_by { a, b =>
+        if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+    }
+    let total: u64 = 0
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let sp = "$src_dir/${e.name}"
+        let dp = "$dst_dir/${e.name}"
+        let rp = "$rel_prefix/${e.name}"
+        if e.kind == .Dir {
+            let sub = copy_dir_files(sp, dp, rp, mut files)?
+            total += sub
+        } else if e.kind == .File {
+            let n = copy_and_hash(sp, dp, rp, mut files)?
+            total += n
+        }
+    }
+    .Ok(total)
+}
+
+priv fn remove_tree(dir: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+        for e in entries {
+            let full = "$dir/${e.name}"
+            if e.kind == .Dir {
+                remove_tree(full)
+            } else {
+                let _ = try std.sys.Fs.remove(full)
+            }
+        }
+    }
+    let _ = try std.sys.Fs.remove(dir)
+}
+
+priv fn sanitize_reason(reason: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(reason.len())
+    for i in 0..reason.len() {
+        let b = reason.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        if ok { out.push_byte(b) } else { out.push_byte(45) }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "manual" }
+    if s.is_empty() { "manual" } else { s }
+}
+
+priv fn render_manifest_json(
+    snap_id: str,
+    created_unix: u64,
+    reason: str,
+    run_count: u64,
+    record_count: u64,
+    logical_digest: str,
+    files: Vec<BackupFileEntry>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512 + files.len() * 140)
+    out.push_str("{\"schema_version\":1,\"snapshot_id\":")
+    push_json_str(mut out, snap_id)
+    out.push_str(",\"created_unix\":")
+    out.push_u64(created_unix)
+    out.push_str(",\"reason\":")
+    push_json_str(mut out, reason)
+    out.push_str(",\"digest_algorithm\":\"blake3-256\",\"run_count\":")
+    out.push_u64(run_count)
+    out.push_str(",\"record_count\":")
+    out.push_u64(record_count)
+    out.push_str(",\"logical_store_digest\":")
+    push_json_str(mut out, logical_digest)
+    out.push_str(",\"files\":[")
+    for i in 0..files.len() {
+        if i > 0 { out.push_byte(44) }
+        out.push_str("{\"path\":")
+        push_json_str(mut out, files[i].path)
+        out.push_str(",\"bytes\":")
+        out.push_u64(files[i].bytes)
+        out.push_str(",\"blake3\":")
+        push_json_str(mut out, files[i].blake3)
+        out.push_byte(125)
+    }
+    out.push_str("]}")
+    let raw = out.to_str() catch { std.Malformed { .. } => "{}" }
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+}
+
+pub fn backup_create_locked(
+    data_dir: str,
+    conf_dir: str,
+    dest_root_in: str,
+    reason_in: str,
+) -> Result<BackupSummary, str> needs { std.sys.Fs, std.sys.Clock } {
+    let base = "$data_dir/frames.log"
+    if (try finish_publication(base)).is_err() {
+        return .Err("Cannot back up while journal publication is incomplete")
+    }
+    let src_st = Store.new()
+    let verdict = src_st.reload_journal_strict(base)
+    if verdict != .Clean {
+        return .Err("Refusing backup of non-clean journal (verdict != Clean)")
+    }
+    if !store_invariants(src_st) {
+        return .Err("Refusing backup: live store failed structural/numeric invariants")
+    }
+    let src_digest = logical_store_digest(src_st)
+    let short_h = if src_digest.len() >= 12 { src_digest[0..12].clone() } else { "empty" }
+    let now_s = (std.time.wall_ns() / 1000000000).to_u64()
+    let reason = sanitize_reason(reason_in)
+    let backups_root = if dest_root_in.is_empty() { "$data_dir/backups" } else { dest_root_in.clone() }
+    if (try std.sys.Fs.make_dir_all(backups_root)).is_err() {
+        return .Err("Failed creating backups root: $backups_root")
+    }
+
+    // Allocate unique immutable snapshot ID
+    let snap_id = "${now_s}-${reason}-${short_h}"
+    let seq: u64 = 1
+    while (std.sys.Fs.exists("$backups_root/$snap_id") catch { std.sys.IoError { .. } => true })
+        || (std.sys.Fs.exists("$backups_root/.$snap_id.staging") catch { std.sys.IoError { .. } => true }) {
+        snap_id = "${now_s}-${reason}-${short_h}-$seq"
+        seq += 1
+    }
+    let stage_dir = "$backups_root/.$snap_id.staging"
+    let final_dir = "$backups_root/$snap_id"
+    if (try std.sys.Fs.make_dir_all("$stage_dir/journal")).is_err() {
+        return .Err("Failed creating staging dir: $stage_dir")
+    }
+
+    let files: Vec<BackupFileEntry> = Vec.new()
+    let total_bytes: u64 = 0
+
+    // 1. Journal archive + all live segments
+    let zst_path = "$base.zst"
+    if (std.sys.Fs.exists(zst_path) catch { std.sys.IoError { .. } => { remove_tree(stage_dir); return .Err("Failed checking frames.log.zst") } }) {
+        match copy_and_hash(zst_path, "$stage_dir/journal/frames.log.zst", "journal/frames.log.zst", mut files) {
+            .Ok(n) => total_bytes += n,
+            .Err(e) => { remove_tree(stage_dir); return .Err(e) },
+        }
+    }
+    let seg_res = try segment_numbers(base)
+    let .Ok(seg_ids) = seg_res else {
+        remove_tree(stage_dir)
+        return .Err("Failed enumerating journal segments")
+    }
+    for i in 0..seg_ids.len() {
+        let sid = seg_ids[i]
+        let name = if sid == 0 { "frames.log" } else { "frames.log.$sid" }
+        match copy_and_hash("$data_dir/$name", "$stage_dir/journal/$name", "journal/$name", mut files) {
+            .Ok(n) => total_bytes += n,
+            .Err(e) => { remove_tree(stage_dir); return .Err(e) },
+        }
+    }
+
+    // 2. Experiments, reports, offsets
+    let exp_path = "$data_dir/experiments.json"
+    if (std.sys.Fs.exists(exp_path) catch { std.sys.IoError { .. } => false }) {
+        match copy_and_hash(exp_path, "$stage_dir/metadata/experiments.json", "metadata/experiments.json", mut files) {
+            .Ok(n) => total_bytes += n,
+            .Err(e) => { remove_tree(stage_dir); return .Err(e) },
+        }
+    }
+    match copy_dir_files("$data_dir/reports", "$stage_dir/metadata/reports", "metadata/reports", mut files) {
+        .Ok(n) => total_bytes += n,
+        .Err(e) => { remove_tree(stage_dir); return .Err(e) },
+    }
+    match copy_dir_files("$data_dir/ssh_offsets", "$stage_dir/offsets", "offsets", mut files) {
+        .Ok(n) => total_bytes += n,
+        .Err(e) => { remove_tree(stage_dir); return .Err(e) },
+    }
+
+    // 3. Non-secret config metadata (boxes.conf + views/; NEVER copy config/tokens!)
+    if !conf_dir.is_empty() {
+        let boxes_p = "$conf_dir/boxes.conf"
+        if (std.sys.Fs.exists(boxes_p) catch { std.sys.IoError { .. } => false }) {
+            match copy_and_hash(boxes_p, "$stage_dir/metadata/boxes.conf", "metadata/boxes.conf", mut files) {
+                .Ok(n) => total_bytes += n,
+                .Err(e) => { remove_tree(stage_dir); return .Err(e) },
+            }
+        }
+        match copy_dir_files("$conf_dir/views", "$stage_dir/metadata/views", "metadata/views", mut files) {
+            .Ok(n) => total_bytes += n,
+            .Err(e) => { remove_tree(stage_dir); return .Err(e) },
+        }
+    }
+
+    // 4. Independent semantic replay verification on the staged copy BEFORE writing manifest
+    let dst_st = Store.new()
+    if dst_st.reload_journal_strict("$stage_dir/journal/frames.log") != .Clean
+        || !store_invariants(dst_st)
+        || dst_st.runs.len() != src_st.runs.len()
+        || dst_st.records != src_st.records
+        || logical_store_digest(dst_st) != src_digest {
+        remove_tree(stage_dir)
+        return .Err("Staged backup replay verification failed")
+    }
+
+    // 5. Write manifest.json, manifest.blake3, and COMPLETE marker durably
+    let manifest_s = render_manifest_json(snap_id, now_s, reason, src_st.runs.len(), src_st.records, src_digest, files)
+    let manifest_b = std.bytes.of_str(manifest_s)
+    let manifest_h = digest(manifest_b.view_of())
+    if (try std.sys.Fs.write_durable("$stage_dir/manifest.json", manifest_b.view_of(), .Stable)).is_err()
+        || (try std.sys.Fs.write_durable("$stage_dir/manifest.blake3", std.bytes.of_str("$manifest_h\n").view_of(), .Stable)).is_err()
+        || (try std.sys.Fs.write_durable("$stage_dir/COMPLETE", std.bytes.of_str("ok\n").view_of(), .Stable)).is_err() {
+        remove_tree(stage_dir)
+        return .Err("Failed writing backup manifest or COMPLETE marker")
+    }
+    if (try std.sys.Fs.rename(stage_dir, final_dir)).is_err() || (try sync_parent(final_dir)).is_err() {
+        remove_tree(stage_dir)
+        return .Err("Failed publishing snapshot directory: $final_dir")
+    }
+
+    .Ok(BackupSummary {
+        snapshot_id: snap_id,
+        path: final_dir,
+        reason: reason,
+        created_unix: now_s,
+        run_count: src_st.runs.len(),
+        record_count: src_st.records,
+        total_bytes: total_bytes,
+        logical_digest: src_digest,
+    })
+}
+
+priv struct ParsedManifest {
+    pub snapshot_id: str,
+    pub reason: str,
+    pub created_unix: u64,
+    pub run_count: u64,
+    pub record_count: u64,
+    pub logical_digest: str,
+    pub files: Vec<BackupFileEntry>,
+}
+
+priv fn parse_manifest(raw: [u8]) -> Result<ParsedManifest, str> {
+    let txt = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return .Err("Manifest is not valid UTF-8") }
+    if (try std.json.Value.parse(txt)).is_err() {
+        return .Err("Manifest JSON syntax invalid")
+    }
+    let root = std.json.Cursor.new(raw)
+    let sv = (root.field("schema_version") catch { std.json.Bad { .. } => return .Err("Missing schema_version") })
+        .as_u64() catch { std.json.Bad { .. } => return .Err("Invalid schema_version") }
+    if sv != 1 {
+        return .Err("Unsupported backup manifest schema_version: $sv")
+    }
+    let snap_id = (root.field("snapshot_id") catch { std.json.Bad { .. } => return .Err("Missing snapshot_id") })
+        .as_str() catch { std.json.Bad { .. } => return .Err("Invalid snapshot_id") }
+    let reason = (root.field("reason") catch { std.json.Bad { .. } => return .Err("Missing reason") })
+        .as_str() catch { std.json.Bad { .. } => return .Err("Invalid reason") }
+    let created_unix = (root.field("created_unix") catch { std.json.Bad { .. } => return .Err("Missing created_unix") })
+        .as_u64() catch { std.json.Bad { .. } => return .Err("Invalid created_unix") }
+    let run_count = (root.field("run_count") catch { std.json.Bad { .. } => return .Err("Missing run_count") })
+        .as_u64() catch { std.json.Bad { .. } => return .Err("Invalid run_count") }
+    let record_count = (root.field("record_count") catch { std.json.Bad { .. } => return .Err("Missing record_count") })
+        .as_u64() catch { std.json.Bad { .. } => return .Err("Invalid record_count") }
+    let logical_digest = (root.field("logical_store_digest") catch { std.json.Bad { .. } => return .Err("Missing logical_store_digest") })
+        .as_str() catch { std.json.Bad { .. } => return .Err("Invalid logical_store_digest") }
+    if logical_digest.len() != 64 {
+        return .Err("Invalid logical_store_digest length")
+    }
+    let farr = root.field("files") catch { std.json.Bad { .. } => return .Err("Missing files array") }
+    let files: Vec<BackupFileEntry> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let c = farr
+    loop {
+        let ne = c.next_elem() catch { std.json.Bad { .. } => return .Err("Malformed files array entry") }
+        let .Some(el) = ne else { break }
+        let p = (el.field("path") catch { std.json.Bad { .. } => return .Err("Missing file path") })
+            .as_str() catch { std.json.Bad { .. } => return .Err("Invalid file path") }
+        let sz = (el.field("bytes") catch { std.json.Bad { .. } => return .Err("Missing file bytes") })
+            .as_u64() catch { std.json.Bad { .. } => return .Err("Invalid file bytes") }
+        let h = (el.field("blake3") catch { std.json.Bad { .. } => return .Err("Missing file blake3") })
+            .as_str() catch { std.json.Bad { .. } => return .Err("Invalid file blake3") }
+        if !is_safe_rel_path(p) || h.len() != 64 || seen.contains(p) {
+            return .Err("Invalid or duplicate manifest file entry: $p")
+        }
+        let _ = seen.insert(p.clone())
+        files.push(BackupFileEntry { path: p, bytes: sz, blake3: h })
+    }
+    .Ok(ParsedManifest {
+        snapshot_id: snap_id,
+        reason: reason,
+        created_unix: created_unix,
+        run_count: run_count,
+        record_count: record_count,
+        logical_digest: logical_digest,
+        files: files,
+    })
+}
+
+pub fn backup_verify_snapshot(snap_dir: str) -> Result<BackupVerifyReport, str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$snap_dir/COMPLETE") catch { std.sys.IoError { .. } => false }) {
+        return .Err("Incomplete snapshot (missing COMPLETE marker): $snap_dir")
+    }
+    let .Ok(mbytes) = try std.sys.Fs.read("$snap_dir/manifest.json") else {
+        return .Err("Missing or unreadable manifest.json in $snap_dir")
+    }
+    let mhash_opt: Option<str> = try std.sys.Fs.read_text("$snap_dir/manifest.blake3")
+    let .Some(mhash_s) = mhash_opt else {
+        return .Err("Missing or unreadable manifest.blake3 in $snap_dir")
+    }
+    if digest(mbytes.view_of()) != mhash_s.trim() {
+        return .Err("Manifest BLAKE3 checksum mismatch in $snap_dir")
+    }
+    let man = parse_manifest(mbytes.view_of())?
+
+    // Physical check: verify every file's size and BLAKE3 digest
+    let total_bytes: u64 = 0
+    let manifest_jfiles: Set<str> = Set.new()
+    for f in man.files {
+        let full = "$snap_dir/${f.path}"
+        let .Ok(raw) = try std.sys.Fs.read(full) else {
+            return .Err("Missing or unreadable backup file: ${f.path}")
+        }
+        if raw.len() != f.bytes {
+            return .Err("File size mismatch for ${f.path}: got ${raw.len()}, expected ${f.bytes}")
+        }
+        if digest(raw.view_of()) != f.blake3 {
+            return .Err("BLAKE3 digest mismatch for ${f.path}")
+        }
+        total_bytes += raw.len()
+        if f.path.starts_with("journal/") {
+            let _ = manifest_jfiles.insert(f.path[8..f.path.len()].clone())
+        }
+    }
+
+    // Verify no unexpected extra journal files exist in journal/
+    if (try std.sys.Fs.list("$snap_dir/journal")) is .Ok(jents) {
+        for e in jents {
+            if !manifest_jfiles.contains(e.name) {
+                return .Err("Unexpected unindexed file in snapshot journal/: ${e.name}")
+            }
+        }
+    }
+
+    // Semantic check: strict replay into fresh Store + all numeric/column invariants + logical digest
+    let st = Store.new()
+    let verdict = st.reload_journal_strict("$snap_dir/journal/frames.log")
+    if verdict != .Clean {
+        return .Err("Snapshot journal replay failed (verdict != Clean)")
+    }
+    if st.runs.len() != man.run_count || st.records != man.record_count {
+        return .Err("Snapshot counts mismatch: got runs=${st.runs.len()} records=${st.records}, expected runs=${man.run_count} records=${man.record_count}")
+    }
+    if !store_invariants(st) {
+        return .Err("Snapshot failed store_invariants (column lengths / finiteness / min<=mean<=max)")
+    }
+    let got_digest = logical_store_digest(st)
+    if got_digest != man.logical_digest {
+        return .Err("Snapshot logical_store_digest mismatch")
+    }
+
+    // Verify PFS1/PFS2 decode on every run's first metric (if any)
+    for r in st.runs {
+        if !r.cols.is_empty() {
+            let pfs1 = st.encode_pfs1([r.hash.clone()], r.cols[0].name, "steps", 64, std.f32.NEG_INFINITY, std.f32.INFINITY)
+            if decode_pfs1_checked(pfs1.view_of()).is_err() {
+                return .Err("Snapshot PFS1 verification failed for run ${r.hash}")
+            }
+        }
+    }
+
+    .Ok(BackupVerifyReport {
+        snapshot_id: man.snapshot_id,
+        run_count: man.run_count,
+        record_count: man.record_count,
+        file_count: man.files.len(),
+        total_bytes: total_bytes,
+        logical_digest: got_digest,
+    })
+}
+
+pub fn backup_list(backups_root: str) -> Vec<BackupSummary> needs { std.sys.Fs } {
+    let out: Vec<BackupSummary> = Vec.new()
+    let .Ok(entries) = try std.sys.Fs.list(backups_root) else { return out }
+    for e in entries {
+        if e.kind != .Dir || e.name.starts_with(".") { continue }
+        let sdir = "$backups_root/${e.name}"
+        if !(std.sys.Fs.exists("$sdir/COMPLETE") catch { std.sys.IoError { .. } => false }) { continue }
+        let .Ok(mbytes) = try std.sys.Fs.read("$sdir/manifest.json") else { continue }
+        let .Ok(man) = parse_manifest(mbytes.view_of()) else { continue }
+        let tot: u64 = 0
+        for f in man.files { tot += f.bytes }
+        out.push(BackupSummary {
+            snapshot_id: man.snapshot_id,
+            path: sdir,
+            reason: man.reason,
+            created_unix: man.created_unix,
+            run_count: man.run_count,
+            record_count: man.record_count,
+            total_bytes: tot,
+            logical_digest: man.logical_digest,
+        })
+    }
+    out.sort_by { a, b =>
+        if a.created_unix > b.created_unix { .Less }
+        else if a.created_unix < b.created_unix { .Greater }
+        else if a.snapshot_id > b.snapshot_id { .Less }
+        else if a.snapshot_id < b.snapshot_id { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+pub fn backup_prune_locked(backups_root: str, keep_in: u64, dry_run: bool) -> Result<(u64, u64), str> needs { std.sys.Fs } {
+    let keep = if keep_in < 1 { 1 } else { keep_in }
+    let snaps = backup_list(backups_root)
+    let verified: Vec<BackupSummary> = Vec.new()
+    for s in snaps {
+        if backup_verify_snapshot(s.path).is_ok() {
+            verified.push(s.clone())
+        }
+    }
+    // Never delete the last verified recoverable snapshot!
+    if verified.len() <= keep {
+        return .Ok((0, verified.len()))
+    }
+    let pruned: u64 = 0
+    for i in keep..verified.len() {
+        if !dry_run {
+            remove_tree(verified[i].path)
+        }
+        pruned += 1
+    }
+    .Ok((pruned, keep))
+}
+
+priv fn resolve_snapshot_dir(backups_root: str, snap_arg: str) -> Result<str, str> needs { std.sys.Fs } {
+    if snap_arg.is_empty() { return .Err("Missing snapshot ID or path") }
+    if snap_arg.contains("/") {
+        if (std.sys.Fs.exists("$snap_arg/manifest.json") catch { std.sys.IoError { .. } => false }) {
+            return .Ok(snap_arg.clone())
+        }
+        return .Err("Snapshot path not found: $snap_arg")
+    }
+    if !safe_key(snap_arg) { return .Err("Invalid snapshot ID: $snap_arg") }
+    let exact = "$backups_root/$snap_arg"
+    if (std.sys.Fs.exists("$exact/manifest.json") catch { std.sys.IoError { .. } => false }) {
+        return .Ok(exact)
+    }
+    // Allow unambiguous prefix match
+    let list = backup_list(backups_root)
+    let hits: Vec<str> = Vec.new()
+    for s in list {
+        if s.snapshot_id.starts_with(snap_arg) { hits.push(s.path.clone()) }
+    }
+    if hits.len() == 1 { return .Ok(hits[0].clone()) }
+    if hits.len() > 1 { return .Err("Ambiguous snapshot prefix: $snap_arg") }
+    .Err("Snapshot not found: $snap_arg")
+}
+
+pub fn restore_snapshot_locked(
+    data_dir: str,
+    conf_dir: str,
+    snap_dir: str,
+    dry_run: bool,
+) -> Result<BackupVerifyReport, str> needs { std.sys.Fs, std.sys.Clock } {
+    // 1. Always verify snapshot completely BEFORE touching live state
+    let report = backup_verify_snapshot(snap_dir)?
+    if dry_run {
+        return .Ok(report)
+    }
+
+    // 2. Parse manifest for exact file list
+    let .Ok(mbytes) = try std.sys.Fs.read("$snap_dir/manifest.json") else {
+        return .Err("Cannot reread manifest.json")
+    }
+    let man = parse_manifest(mbytes.view_of())?
+
+    // 3. Take a pre-restore safety backup of live state if live journal is currently clean & non-empty
+    let live_base = "$data_dir/frames.log"
+    let live_st = Store.new()
+    if live_st.reload_journal_strict(live_base) == .Clean && live_st.records > 0 {
+        let _ = backup_create_locked(data_dir, conf_dir, "", "pre-restore")?
+    }
+
+    // 4. Stage journal files into same-filesystem .restore_stage and verify replay BEFORE replacing live
+    let stage = "$data_dir/.restore_stage"
+    remove_tree(stage)
+    if (try std.sys.Fs.make_dir_all(stage)).is_err() {
+        return .Err("Failed creating restore staging dir")
+    }
+    let jnames: Vec<str> = Vec.new()
+    for f in man.files {
+        if !f.path.starts_with("journal/") { continue }
+        let jname = f.path[8..f.path.len()].clone()
+        if !safe_key(jname) {
+            remove_tree(stage)
+            return .Err("Invalid journal filename in manifest: $jname")
+        }
+        let .Ok(raw) = try std.sys.Fs.read("$snap_dir/${f.path}") else {
+            remove_tree(stage)
+            return .Err("Failed reading snapshot file: ${f.path}")
+        }
+        if digest(raw.view_of()) != f.blake3 {
+            remove_tree(stage)
+            return .Err("Snapshot file mutated during restore: ${f.path}")
+        }
+        if (try std.sys.Fs.write_durable("$stage/$jname", raw.view_of(), .Stable)).is_err() {
+            remove_tree(stage)
+            return .Err("Failed staging $jname")
+        }
+        jnames.push(jname)
+    }
+
+    let stg_st = Store.new()
+    if stg_st.reload_journal_strict("$stage/frames.log") != .Clean
+        || !store_invariants(stg_st)
+        || logical_store_digest(stg_st) != report.logical_digest {
+        remove_tree(stage)
+        return .Err("Staged restore verification failed; live data untouched")
+    }
+
+    // 5. Publish staged journal files into data_dir
+    let _ = try std.sys.Fs.remove("$live_base.publish")
+    let _ = try std.sys.Fs.remove("$live_base.stage")
+    if (try segment_numbers(live_base)) is .Ok(old_ids) {
+        let i = old_ids.len()
+        while i > 0 {
+            i -= 1
+            let p = if old_ids[i] == 0 { live_base.clone() } else { "$live_base.${old_ids[i]}" }
+            let _ = try std.sys.Fs.remove(p)
+        }
+    }
+    let _ = try std.sys.Fs.remove("$live_base.zst")
+    for jn in jnames {
+        if (try std.sys.Fs.rename("$stage/$jn", "$data_dir/$jn")).is_err() {
+            return .Err("Failed moving staged journal file $jn into place")
+        }
+    }
+    let _ = try sync_parent(live_base)
+    remove_tree(stage)
+
+    // 6. Restore metadata files (experiments.json, reports/, offsets/, views/, boxes.conf)
+    for f in man.files {
+        if f.path.starts_with("journal/") { continue }
+        let .Ok(raw) = try std.sys.Fs.read("$snap_dir/${f.path}") else { continue }
+        if digest(raw.view_of()) != f.blake3 { continue }
+        let dst = if f.path == "metadata/experiments.json" {
+            "$data_dir/experiments.json"
+        } else if f.path.starts_with("metadata/reports/") {
+            "$data_dir/reports/${f.path[17..f.path.len()]}"
+        } else if f.path.starts_with("offsets/") {
+            "$data_dir/ssh_offsets/${f.path[8..f.path.len()]}"
+        } else if f.path == "metadata/boxes.conf" && !conf_dir.is_empty() {
+            "$conf_dir/boxes.conf"
+        } else if f.path.starts_with("metadata/views/") && !conf_dir.is_empty() {
+            "$conf_dir/views/${f.path[15..f.path.len()]}"
+        } else {
+            ""
+        }
+        if !dst.is_empty() {
+            let _ = try std.sys.Fs.make_dir_all(parent_dir(dst))
+            let _ = try replace_file(dst, raw, false)
+        }
+    }
+
+    // 7. Final post-restore verification on live data_dir
+    let post_st = Store.new()
+    if post_st.reload_journal_strict(live_base) != .Clean
+        || !store_invariants(post_st)
+        || logical_store_digest(post_st) != report.logical_digest {
+        return .Err("Post-restore live verification failed — pre-restore backup is available in $data_dir/backups")
+    }
+    .Ok(report)
+}
+
+pub fn maintenance(data_dir: str, conf_dir: str, op: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if (try std.sys.Fs.make_dir_all(data_dir)).is_err() {
+        std.sys.Stdio.eprintln("Cannot access data dir: $data_dir")
+        return 1
+    }
+    let .Ok(lock) = try lock_store(data_dir) else {
+        std.sys.Stdio.eprintln("Cannot acquire exclusive lock on $data_dir (is hub running?)")
+        return 1
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let jpath = "$data_dir/frames.log"
+    // Take automatic verified pre-mutation safety snapshot when journal is non-empty
+    let pre_st = Store.new()
+    if pre_st.reload_journal_strict(jpath) == .Clean && pre_st.records > 0 {
+        match backup_create_locked(data_dir, conf_dir, "", "pre-$op") {
+            .Ok(b) => {
+                let _ = try std.sys.Stdio.write_out("Pre-$op safety backup: ${b.snapshot_id} (${b.run_count} runs, ${b.record_count} records)\n")
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Aborting $op: pre-mutation safety backup failed ($e)")
+                return 1
+            },
+        }
+    }
+
+    if op == "compact" {
+        match compact_journal_zstd(jpath) {
+            .NothingToCompact => {
+                let _ = try std.sys.Stdio.write_out("Nothing new to compact in $jpath\n")
+                0
+            },
+            .Ok { raw_in, zst_out, records } => {
+                let _ = try std.sys.Stdio.write_out("Compacted $raw_in raw bytes -> $zst_out bytes ($records records) in $jpath.zst\n")
+                0
+            },
+            .Err { msg } => {
+                std.sys.Stdio.eprintln("Compact failed (journal untouched): $msg")
+                1
+            },
+        }
+    } else if op == "clear-demo" || op == "delete-run" {
+        let is_demo = op == "clear-demo"
+        let target = if args.is_empty() { "" } else { args[0] }
+        match delete_runs_from_journal(jpath, is_demo, target) {
+            .NothingToCompact => {
+                let _ = try std.sys.Stdio.write_out("No matching runs found; journal untouched.\n")
+                0
+            },
+            .Ok { zst_out, records, .. } => {
+                let _ = try std.sys.Stdio.write_out("Updated archive $jpath.zst ($zst_out bytes, $records surviving records; pre-$op backup verified).\n")
+                0
+            },
+            .Err { msg } => {
+                std.sys.Stdio.eprintln("$op failed (journal untouched): $msg")
+                1
+            },
+        }
+    } else {
+        std.sys.Stdio.eprintln("Unknown maintenance op: $op")
+        2
+    }
+}
+
+pub fn cli_backup(ctx: CliCtx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let sub = if args.is_empty() { "list" } else { args[0] }
+    let dest = opt_val(args, "--dest", "")
+    let backups_root = if dest.is_empty() { "${ctx.data_dir}/backups" } else { dest.clone() }
+    if sub == "-h" || sub == "--help" {
+        let _ = try std.sys.Stdio.write_out("Usage:\n  puffertel backup create [--dest DIR] [--reason TAG]\n  puffertel backup list [--dest DIR]\n  puffertel backup verify <SNAP | --all> [--dest DIR]\n  puffertel backup prune [--keep N] [--dry-run] [--dest DIR]\n")
+        return 0
+    }
+    if sub == "list" {
+        let list = backup_list(backups_root)
+        if list.is_empty() {
+            let _ = try std.sys.Stdio.write_out("No backups in $backups_root\n")
+            return 0
+        }
+        for s in list {
+            let short_d = if s.logical_digest.len() >= 12 { s.logical_digest[0..12] } else { s.logical_digest }
+            let _ = try std.sys.Stdio.write_out("${s.snapshot_id}  runs=${s.run_count}  records=${s.record_count}  bytes=${s.total_bytes}  digest=$short_d  reason=${s.reason}\n")
+        }
+        return 0
+    }
+    if sub == "verify" {
+        if flag_present(args, "--all") {
+            let list = backup_list(backups_root)
+            if list.is_empty() {
+                let _ = try std.sys.Stdio.write_out("No backups to verify in $backups_root\n")
+                return 0
+            }
+            let failed: u64 = 0
+            for s in list {
+                match backup_verify_snapshot(s.path) {
+                    .Ok(r) => {
+                        let _ = try std.sys.Stdio.write_out("OK    ${r.snapshot_id}  runs=${r.run_count}  records=${r.record_count}  files=${r.file_count}  digest=${r.logical_digest[0..12]}\n")
+                    },
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("FAIL  ${s.snapshot_id}: $e")
+                        failed += 1
+                    },
+                }
+            }
+            return if failed == 0 { 0 } else { 1 }
+        }
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: puffertel backup verify <SNAP | --all>")
+            return 2
+        }
+        let .Ok(sdir) = resolve_snapshot_dir(backups_root, args[1]) else {
+            std.sys.Stdio.eprintln("Snapshot not found: ${args[1]}")
+            return 1
+        }
+        match backup_verify_snapshot(sdir) {
+            .Ok(r) => {
+                let _ = try std.sys.Stdio.write_out("VERIFIED ${r.snapshot_id} (runs=${r.run_count}, records=${r.record_count}, files=${r.file_count}, bytes=${r.total_bytes}, digest=${r.logical_digest[0..16]})\n")
+                return 0
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("BACKUP VERIFY FAILED: $e")
+                return 1
+            },
+        }
+    }
+    if sub == "create" {
+        let reason = opt_val(args, "--reason", "manual")
+        let was_running = pid_file_alive("${ctx.state_dir}/server.pid", ctx.self_bin).is_some()
+        if was_running && !cli_stop(ctx) { return 1 }
+        let rc: u8 = match try lock_store(ctx.data_dir) {
+            .Ok(lock) => {
+                let r = backup_create_locked(ctx.data_dir, ctx.conf_dir, dest, reason)
+                std.sys.Fs.Lock.release(move lock)
+                match r {
+                    .Ok(b) => {
+                        let _ = try std.sys.Stdio.write_out("Created verified backup: ${b.snapshot_id}\n  path: ${b.path}\n  runs=${b.run_count} records=${b.record_count} bytes=${b.total_bytes} digest=${b.logical_digest[0..16]}\n")
+                        0
+                    },
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("Backup failed: $e")
+                        1
+                    },
+                }
+            },
+            .Err(_) => {
+                std.sys.Stdio.eprintln("Cannot acquire exclusive lock on ${ctx.data_dir}")
+                1
+            },
+        }
+        if was_running { let _ = cli_start(ctx, Vec.new()) }
+        return rc
+    }
+    if sub == "prune" {
+        let keep_s = opt_val(args, "--keep", "7")
+        let keep = std.num.parse_u64(keep_s) catch { std.Malformed { .. } => 7, std.Overflow { .. } => 7 }
+        let dry = flag_present(args, "--dry-run")
+        let .Ok(lock) = try lock_store(ctx.data_dir) else {
+            std.sys.Stdio.eprintln("Cannot acquire exclusive lock on ${ctx.data_dir}")
+            return 1
+        }
+        let r = backup_prune_locked(backups_root, keep, dry)
+        std.sys.Fs.Lock.release(move lock)
+        match r {
+            .Ok((pruned, kept)) => {
+                let tag = if dry { "[dry-run] Would prune" } else { "Pruned" }
+                let _ = try std.sys.Stdio.write_out("$tag $pruned snapshot(s); kept $kept verified snapshot(s).\n")
+                return 0
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Prune failed: $e")
+                return 1
+            },
+        }
+    }
+    std.sys.Stdio.eprintln("Unknown backup subcommand: $sub")
+    2
+}
+
+pub fn cli_restore(ctx: CliCtx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        let _ = try std.sys.Stdio.write_out("Usage: puffertel restore <SNAP_ID_OR_PATH> [--dry-run] [--dest DIR]\n")
+        return 0
+    }
+    let snap_arg = args[0]
+    let dest = opt_val(args, "--dest", "")
+    let backups_root = if dest.is_empty() { "${ctx.data_dir}/backups" } else { dest }
+    let dry = flag_present(args, "--dry-run")
+    let .Ok(sdir) = resolve_snapshot_dir(backups_root, snap_arg) else {
+        std.sys.Stdio.eprintln("Snapshot not found: $snap_arg")
+        return 1
+    }
+    if dry {
+        match restore_snapshot_locked(ctx.data_dir, ctx.conf_dir, sdir, true) {
+            .Ok(r) => {
+                let _ = try std.sys.Stdio.write_out("[dry-run] Snapshot ${r.snapshot_id} verified and ready to restore (runs=${r.run_count}, records=${r.record_count}, digest=${r.logical_digest[0..16]}).\n")
+                return 0
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Dry-run restore failed: $e")
+                return 1
+            },
+        }
+    }
+    let was_running = pid_file_alive("${ctx.state_dir}/server.pid", ctx.self_bin).is_some()
+    if was_running && !cli_stop(ctx) { return 1 }
+    let rc: u8 = match try lock_store(ctx.data_dir) {
+        .Ok(lock) => {
+            let r = restore_snapshot_locked(ctx.data_dir, ctx.conf_dir, sdir, false)
+            std.sys.Fs.Lock.release(move lock)
+            match r {
+                .Ok(rep) => {
+                    let _ = try std.sys.Stdio.write_out("Restored ${rep.snapshot_id} (runs=${rep.run_count}, records=${rep.record_count}, digest=${rep.logical_digest[0..16]})\n")
+                    0
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("Restore failed: $e")
+                    1
+                },
+            }
+        },
+        .Err(_) => {
+            std.sys.Stdio.eprintln("Cannot acquire exclusive lock on ${ctx.data_dir}")
+            1
+        },
+    }
+    if was_running { let _ = cli_start(ctx, Vec.new()) }
+    rc
+}

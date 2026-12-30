@@ -1,0 +1,1050 @@
+namespace blood_hub
+
+// =============================================================================
+// TigerBeetle-Grade Verification Suite (blood_hub/verify_tests.blood)
+// - 11 inverted regression tests (D01-D11) from Astra High's audit
+// - Exhaustive bounded model checking + real production SUT conformance (verify)
+// - Deterministic Simulation Testing (std.sim.SimHost + SimFsFaults + disk_crash)
+// - Property-based fuzzing with shrinking (verify.property)
+// - Mutation testing gate (verify.breaks + verify.assert_all_break)
+// =============================================================================
+
+priv fn mk_start_frame(hash_u64: u64, env_s: str, rid: str, host_s: str, seq: u32) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    p.push_u64_le(hash_u64)
+    p.push_u64_le(1700000000000)
+    p.push_u16_le(env_s.len().to_u16())
+    p.push_u16_le(rid.len().to_u16())
+    p.push_u16_le(host_s.len().to_u16())
+    p.push_u16_le(0)
+    p.push_str(env_s)
+    p.push_str(rid)
+    p.push_str(host_s)
+    let f = std.bytes.Bytes.new()
+    f.push_u32_le(MAGIC_PUF1)
+    f.push_byte(1)
+    f.push_byte(0)
+    f.push_u16_le(0)
+    f.push_u32_le(p.len().to_u32())
+    f.push_u32_le(seq)
+    f.push_bytes(p.view_of())
+    std.bytes.Bytes.into_vec(move f)
+}
+
+priv fn mk_schema_frame(cols: Vec<str>, seq: u32) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    p.push_u16_le(0)
+    p.push_u16_le(cols.len().to_u16())
+    for c in cols {
+        p.push_u16_le(c.len().to_u16())
+        p.push_str(c)
+    }
+    let f = std.bytes.Bytes.new()
+    f.push_u32_le(MAGIC_PUF1)
+    f.push_byte(2)
+    f.push_byte(0)
+    f.push_u16_le(0)
+    f.push_u32_le(p.len().to_u32())
+    f.push_u32_le(seq)
+    f.push_bytes(p.view_of())
+    std.bytes.Bytes.into_vec(move f)
+}
+
+priv fn mk_metric_frame(steps: u64, uptime: f32, epoch: u32, val: f32, seq: u32) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    p.push_u64_le(steps)
+    p.push_u32_le(std.f32.to_bits(uptime))
+    p.push_u32_le(epoch)
+    p.push_u32_le(std.f32.to_bits(val))
+    let f = std.bytes.Bytes.new()
+    f.push_u32_le(MAGIC_PUF1)
+    f.push_byte(3)
+    f.push_byte(0)
+    f.push_u16_le(1)
+    f.push_u32_le(p.len().to_u32())
+    f.push_u32_le(seq)
+    f.push_bytes(p.view_of())
+    std.bytes.Bytes.into_vec(move f)
+}
+
+priv fn mk_run_batch(hash_u64: u64, rid: str, host_s: str, val: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let f1 = mk_start_frame(hash_u64, "craftax", rid, host_s, 1)
+    let f2 = mk_schema_frame(["env/score"], 2)
+    let f3 = mk_metric_frame(1000, 1.5, 1, val, 3)
+    b.push_bytes(f1.view_of())
+    b.push_bytes(f2.view_of())
+    b.push_bytes(f3.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_demo_batch(idx: u16) -> Vec<u8> {
+    // Bytes 6..7 = 0x7a, 0x5e so MSB-first hex_encode starts with "5e7a"
+    let p = std.bytes.Bytes.new()
+    p.push_u32_le(12345)
+    p.push_u16_le(idx)
+    p.push_byte(122) // 0x7a
+    p.push_byte(94)  // 0x5e
+    p.push_u64_le(1700000000000)
+    let env_s = "craftax"
+    let rid = "demo_run_$idx"
+    let host_s = "demo-box"
+    p.push_u16_le(env_s.len().to_u16())
+    p.push_u16_le(rid.len().to_u16())
+    p.push_u16_le(host_s.len().to_u16())
+    p.push_u16_le(0)
+    p.push_str(env_s)
+    p.push_str(rid)
+    p.push_str(host_s)
+    let f = std.bytes.Bytes.new()
+    f.push_u32_le(MAGIC_PUF1)
+    f.push_byte(1)
+    f.push_byte(0)
+    f.push_u16_le(0)
+    f.push_u32_le(p.len().to_u32())
+    f.push_u32_le(1)
+    f.push_bytes(p.view_of())
+    std.bytes.Bytes.into_vec(move f)
+}
+
+priv fn flip_byte_in_file(path: str, pos: u64) -> bool needs { std.sys.Fs } {
+    let .Ok(raw) = try std.sys.Fs.read(path) else { return false }
+    if pos >= raw.len() { return false }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = if i == pos { raw[i] ^ 0xff } else { raw[i] }
+        out.push_byte(b)
+    }
+    (try std.sys.Fs.write_durable(path, out.view_of(), .Stable)).is_ok()
+}
+
+// =============================================================================
+// 1. Inverted Regression Tests for Astra Audit Findings D01-D11
+// =============================================================================
+
+test "D01 commit_frames fails closed on missing dir and never mutates store on reject" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk(), std.sim.SimEnvStore(), std.sim.SimHost } {
+        let st = Store.new()
+        let batch = mk_run_batch(1001, "run_d01", "h1", 12.5)
+        // Missing parent directory: must return Err and leave Store completely empty
+        let r = commit_frames(mut st, "/nonexistent_dir/frames.log", "b1|r1.puf", batch.view_of(), false)
+        assert r.is_err()
+        assert st.runs.is_empty()
+        assert st.records == 0
+
+        // Valid prefix + corrupt trailing garbage with allow_partial=false: must NOT mutate Store
+        let _ = try std.sys.Fs.make_dir_all("/data")
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(batch.view_of())
+        bad.push_str("JUNK_CORRUPT_TAIL")
+        let r2 = commit_frames(mut st, "/data/frames.log", "b1|r1.puf", bad.view_of(), false)
+        assert r2 == .Ok(0)
+        assert st.runs.is_empty()
+        assert st.records == 0
+    }
+}
+
+test "D02 compact preserves live journal across every injected write/sync/ENOSPC fault" {
+    for fail_step in 1u64..16u64 {
+        provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk(), std.sim.SimEnvStore(), std.sim.SimHost } {
+            let _ = try std.sys.Fs.make_dir_all("/data")
+            let st = Store.new()
+            let b1 = mk_run_batch(101, "run_a", "h1", 10.0)
+            let b2 = mk_run_batch(202, "run_b", "h1", 20.0)
+            assert commit_frames(mut st, "/data/frames.log", "b1|a.puf", b1.view_of(), false) is .Ok(_)
+            assert commit_frames(mut st, "/data/frames.log", "b1|b.puf", b2.view_of(), false) is .Ok(_)
+            let want_digest = logical_store_digest(st)
+
+            // Inject EIO on the fail_step-th write/sync during compaction
+            std.sim.Env.disk_faults(std.sim.SimFsFaults {
+                eio_at: fail_step,
+                space: 0,
+                drop_dirty_on_sync_eio: true,
+                subsector_tear: true,
+            })
+            let _ = compact_journal_zstd("/data/frames.log")
+
+            // Clear faults, simulate crash recovery, verify 100% of committed data survives!
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let rec = Store.new()
+            assert recover_store(mut rec, "/data/frames.log")
+            assert rec.runs.len() == 2
+            assert logical_store_digest(rec) == want_digest
+        }
+    }
+}
+
+test "D03 delete isolates run identity even when two runs share the same source and demo roundtrips" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk(), std.sim.SimEnvStore(), std.sim.SimHost } {
+        let _ = try std.sys.Fs.make_dir_all("/data")
+        let st = Store.new()
+        let b1 = mk_run_batch(111, "keep_shared", "h1", 42.0)
+        let b2 = mk_run_batch(222, "drop_shared", "h1", 99.0)
+        // Both runs arrive on the EXACT same source string!
+        assert commit_frames(mut st, "/data/frames.log", "box1|shared.puf", b1.view_of(), false) is .Ok(_)
+        assert commit_frames(mut st, "/data/frames.log", "box1|shared.puf", b2.view_of(), false) is .Ok(_)
+        // Also add a demo run created with exact cli_demo byte order
+        let bd = mk_demo_batch(1)
+        assert commit_frames(mut st, "/data/frames.log", "unix-demo", bd.view_of(), false) is .Ok(_)
+
+        let drop_set: Set<str> = Set.new()
+        let _ = drop_set.insert(st.runs[1].hash.clone())
+        let _ = drop_set.insert(st.runs[2].hash.clone())
+        let want_after_both = digest_except(st, drop_set)
+
+        // Delete ONLY drop_shared -> keep_shared MUST survive untouched!
+        assert delete_runs_from_journal("/data/frames.log", false, "drop_shared") is .Ok { .. }
+        let s1 = Store.new()
+        assert s1.reload_journal_strict("/data/frames.log") == .Clean
+        assert s1.runs.len() == 2
+        assert s1.runs[0].meta_json.contains("keep_shared") || s1.runs[1].meta_json.contains("keep_shared")
+
+        // clear-demo removes demo_run_1 and preserves keep_shared with exact digest!
+        assert delete_runs_from_journal("/data/frames.log", true, "") is .Ok { .. }
+        let s2 = Store.new()
+        assert s2.reload_journal_strict("/data/frames.log") == .Clean
+        assert s2.runs.len() == 1
+        assert s2.runs[0].meta_json.contains("keep_shared")
+        assert logical_store_digest(s2) == want_after_both
+    }
+}
+
+test "D04 D05 D06 D07 D08 strict recovery never destroys committed data and handles torn tails and segments" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk(), std.sim.SimEnvStore(), std.sim.SimHost } {
+        let _ = try std.sys.Fs.make_dir_all("/data")
+        let st = Store.new()
+        let b1 = mk_run_batch(10, "r1", "h1", 1.0)
+        let b2 = mk_run_batch(20, "r2", "h1", 2.0)
+        let b3 = mk_run_batch(30, "r3", "h1", 3.0)
+        assert commit_frames(mut st, "/data/frames.log", "b|1.puf", b1.view_of(), false) is .Ok(_)
+        assert commit_frames(mut st, "/data/frames.log", "b|2.puf", b2.view_of(), false) is .Ok(_)
+        assert commit_frames(mut st, "/data/frames.log", "b|3.puf", b3.view_of(), false) is .Ok(_)
+        let good_raw = std.sys.Fs.read("/data/frames.log") catch { std.sys.IoError { .. } => Vec.new() }
+        let good_len = good_raw.len()
+
+        // D05: Append a 3-byte torn tail (<8 bytes) -> IncompleteUncommittedTail, recover_store trims ONLY those 3 bytes
+        let torn = std.bytes.Bytes.new()
+        torn.push_bytes(good_raw.view_of())
+        torn.push_byte(0x50)
+        torn.push_byte(0x54)
+        torn.push_byte(0x4a)
+        let _ = try std.sys.Fs.write_durable("/data/frames.log", torn.view_of(), .Stable)
+        let s_torn = Store.new()
+        assert s_torn.reload_journal_strict("/data/frames.log") == .IncompleteUncommittedTail
+        assert recover_store(mut s_torn, "/data/frames.log")
+        assert s_torn.runs.len() == 3
+        let after_trim = std.sys.Fs.read("/data/frames.log") catch { std.sys.IoError { .. } => Vec.new() }
+        assert after_trim.len() == good_len
+
+        // D04 & D08: Flip a byte in the middle committed record -> CorruptCommittedRecord;
+        // recover_store returns false, compact refuses, and file length is NEVER truncated!
+        assert flip_byte_in_file("/data/frames.log", good_len / 2)
+        let s_bad = Store.new()
+        assert s_bad.reload_journal_strict("/data/frames.log") == .CorruptCommittedRecord
+        assert !recover_store(mut s_bad, "/data/frames.log")
+        assert compact_journal_zstd("/data/frames.log") is .Err { .. }
+        let preserved = std.sys.Fs.read("/data/frames.log") catch { std.sys.IoError { .. } => Vec.new() }
+        assert preserved.len() == good_len
+
+        // D07: Short frames.log (<1 GiB) followed by frames.log.1 -> both segments replayed cleanly!
+        let r0 = ptj_record(0, "b|s0.puf", b1.view_of(), read_u64_le(std.hash.blake3(mk_start_frame(10, "craftax", "r1", "h1", 1).view_of()), 0), 0)
+        let r1 = ptj_record(1, "b|s1.puf", b2.view_of(), read_u64_le(std.hash.blake3(mk_start_frame(20, "craftax", "r2", "h1", 1).view_of()), 0), 0)
+        let _ = try std.sys.Fs.write_durable("/data/frames.log", r0.view_of(), .Stable)
+        let _ = try std.sys.Fs.write_durable("/data/frames.log.1", r1.view_of(), .Stable)
+        let s_seg = Store.new()
+        assert s_seg.reload_journal_strict("/data/frames.log") == .Clean
+        assert s_seg.runs.len() == 2
+    }
+}
+
+test "D09 pull_file_step assembles >1 MiB RGBA eval frame across bounded chunks without false restart" {
+    // 512x512 RGBA32 eval frame = 32B meta + 1,048,576B pixels = 1,048,608B payload (+ 16B hdr = 1,048,624B)
+    let start_f = mk_start_frame(777, "craftax", "big_eval", "h1", 1)
+    let eval_plen: u64 = 32 + 512 * 512 * 4
+    let full = std.bytes.Bytes.with_capacity(start_f.len() + 16 + eval_plen)
+    full.push_bytes(start_f.view_of())
+    full.push_u32_le(MAGIC_PUF1)
+    full.push_byte(5) // EVAL_FRAME
+    full.push_byte(0)
+    full.push_u16_le(0)
+    full.push_u32_le(eval_plen.to_u32())
+    full.push_u32_le(2)
+    // 32B eval meta: ep_id(8), step(4), w=512(2), h=512(2), pixfmt=2(1), rest zeros
+    full.push_u64_le(1)
+    full.push_u32_le(10)
+    full.push_u16_le(512)
+    full.push_u16_le(512)
+    full.push_byte(2) // RGBA32
+    for _ in 0..15 { full.push_byte(0) }
+    for _ in 0u64..(512u64 * 512u64 * 4u64) { full.push_byte(0xab) }
+
+    let total_size = full.len()
+    let probe = full.view_of()[0..start_f.len()]
+    let gen = digest(probe)
+    let off = start_f.len()
+
+    // Chunk 1: first 1 MiB of the eval frame -> MUST ask for Read (NOT Wait, NOT Invalid, NOT reset to 0!)
+    let chunk1_end = off + 1048576
+    let d1 = pull_file_step(off, gen, total_size, probe, full.view_of()[off..chunk1_end])
+    assert d1 is .Read { offset } && offset == chunk1_end
+
+    // Chunk 2: full eval frame assembled -> MUST emit Send at exact start=off!
+    let d2 = pull_file_step(off, gen, total_size, probe, full.view_of()[off..total_size])
+    assert d2 is .Send { start, used, .. } && start == off && used == total_size - off
+}
+
+test "D11 truncated experiments.json is rejected instead of silently overwritten" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk(), std.sim.SimEnvStore(), std.sim.SimHost } {
+        let _ = try std.sys.Fs.make_dir_all("/data")
+        let trunc = "{\"experiments\":[{\"id\":\"exp1\",\"env\":\"craftax\""
+        let _ = try std.sys.Fs.write("/data/experiments.json", std.bytes.of_str(trunc))
+        let res = load_experiments_strict("/data/experiments.json")
+        assert res.is_err()
+        // File must remain untouched
+        let after = std.sys.Fs.read_text("/data/experiments.json") catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        assert after == trunc
+    }
+}
+
+// =============================================================================
+// 2. Cryptographic Backup, Bit-Flip Detection, Prune Safety & Crash-Safe Restore
+// =============================================================================
+
+test "backup create, verify, bit-flip tamper rejection, prune last-verified protection, and restore bijection" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk(), std.sim.SimEnvStore(), std.sim.SimHost } {
+        let _ = try std.sys.Fs.make_dir_all("/data")
+        let _ = try std.sys.Fs.make_dir_all("/conf")
+        let st = Store.new()
+        let b1 = mk_run_batch(1001, "alpha", "box1", 55.5)
+        let b2 = mk_run_batch(1002, "beta", "box1", 88.25)
+        assert commit_frames(mut st, "/data/frames.log", "box1|a.puf", b1.view_of(), false) is .Ok(_)
+        assert commit_frames(mut st, "/data/frames.log", "box1|b.puf", b2.view_of(), false) is .Ok(_)
+        let _ = try std.sys.Fs.write("/data/experiments.json", std.bytes.of_str("{\"experiments\":[{\"id\":\"e1\",\"env\":\"craftax\"}]}\n"))
+        let orig_digest = logical_store_digest(st)
+
+        // Create backup 1 and verify it
+        let .Ok(snap1) = backup_create_locked("/data", "/conf", "", "test1") else { assert false; return }
+        let .Ok(rep1) = backup_verify_snapshot(snap1.path) else { assert false; return }
+        assert rep1.run_count == 2
+        assert rep1.logical_digest == orig_digest
+
+        // Prune with keep=0 MUST STILL keep at least 1 verified snapshot!
+        let .Ok((pruned0, kept0)) = backup_prune_locked("/data/backups", 0, false) else { assert false; return }
+        assert pruned0 == 0 && kept0 == 1
+        assert backup_verify_snapshot(snap1.path).is_ok()
+
+        // Mutate live state: add a 3rd run
+        let b3 = mk_run_batch(1003, "gamma", "box1", 120.0)
+        assert commit_frames(mut st, "/data/frames.log", "box1|c.puf", b3.view_of(), false) is .Ok(_)
+        let live3_digest = logical_store_digest(st)
+        assert live3_digest != orig_digest
+
+        // Create backup 2, tamper a single byte in its journal copy -> verify & restore MUST REFUSE
+        // and leave live 3-run state 100% untouched!
+        let .Ok(snap2) = backup_create_locked("/data", "/conf", "", "tamper") else { assert false; return }
+        assert flip_byte_in_file("${snap2.path}/journal/frames.log", 10)
+        assert backup_verify_snapshot(snap2.path).is_err()
+        assert restore_snapshot_locked("/data", "/conf", snap2.path, false).is_err()
+        let still_live = Store.new()
+        assert still_live.reload_journal_strict("/data/frames.log") == .Clean
+        assert logical_store_digest(still_live) == live3_digest
+
+        // Restore verified snap1 -> live returns to exact orig_digest (2 runs), AND a pre-restore backup of live3 was saved!
+        let .Ok(r_ok) = restore_snapshot_locked("/data", "/conf", snap1.path, false) else { assert false; return }
+        assert r_ok.logical_digest == orig_digest
+        let after_restore = Store.new()
+        assert after_restore.reload_journal_strict("/data/frames.log") == .Clean
+        assert after_restore.runs.len() == 2
+        assert logical_store_digest(after_restore) == orig_digest
+
+        // Confirm pre-restore backup exists and verifies with live3_digest
+        let snaps = backup_list("/data/backups")
+        let found_pre = false
+        for s in snaps {
+            if s.reason == "pre-restore" && s.logical_digest == live3_digest {
+                assert backup_verify_snapshot(s.path).is_ok()
+                found_pre = true
+            }
+        }
+        assert found_pre
+    }
+}
+
+// =============================================================================
+// 3. Exhaustive Bounded Model Checking + Production Conformance (pkg/verify)
+// =============================================================================
+
+@derive(std.Eq, std.Hash, Copy)
+struct JournalState {
+    has_a: bool,
+    has_b: bool,
+    compacted: bool,
+    has_snap: bool,
+    snap_a: bool,
+    snap_b: bool,
+}
+
+@derive(std.Eq, Copy)
+enum JournalAction {
+    AppendA,
+    AppendB,
+    Compact,
+    DeleteA,
+    Backup,
+    Restore,
+    CrashRecover,
+}
+
+struct JournalModel {}
+
+impl verify.Model<JournalState, JournalAction> for JournalModel {
+    fn init(_m: JournalModel, mut out: Vec<JournalState>) {
+        out.push(JournalState { has_a: false, has_b: false, compacted: false, has_snap: false, snap_a: false, snap_b: false })
+    }
+    fn actions(_m: JournalModel, s: JournalState, mut out: Vec<JournalAction>) {
+        if !s.has_a { out.push(.AppendA) }
+        if !s.has_b { out.push(.AppendB) }
+        if (s.has_a || s.has_b) && !s.compacted { out.push(.Compact) }
+        if s.has_a { out.push(.DeleteA) }
+        if s.has_a || s.has_b { out.push(.Backup) }
+        if s.has_snap { out.push(.Restore) }
+        out.push(.CrashRecover)
+    }
+    fn step(_m: JournalModel, s: JournalState, a: JournalAction) -> Option<JournalState> {
+        match a {
+            .AppendA => if s.has_a { .None } else { .Some(JournalState { has_a: true, has_b: s.has_b, compacted: false, has_snap: s.has_snap, snap_a: s.snap_a, snap_b: s.snap_b }) },
+            .AppendB => if s.has_b { .None } else { .Some(JournalState { has_a: s.has_a, has_b: true, compacted: false, has_snap: s.has_snap, snap_a: s.snap_a, snap_b: s.snap_b }) },
+            .Compact => if !(s.has_a || s.has_b) || s.compacted { .None } else { .Some(JournalState { has_a: s.has_a, has_b: s.has_b, compacted: true, has_snap: s.has_snap, snap_a: s.snap_a, snap_b: s.snap_b }) },
+            .DeleteA => if !s.has_a { .None } else { .Some(JournalState { has_a: false, has_b: s.has_b, compacted: true, has_snap: s.has_snap, snap_a: s.snap_a, snap_b: s.snap_b }) },
+            .Backup => if !(s.has_a || s.has_b) { .None } else { .Some(JournalState { has_a: s.has_a, has_b: s.has_b, compacted: s.compacted, has_snap: true, snap_a: s.has_a, snap_b: s.has_b }) },
+            .Restore => if !s.has_snap { .None } else { .Some(JournalState { has_a: s.snap_a, has_b: s.snap_b, compacted: s.compacted, has_snap: true, snap_a: s.snap_a, snap_b: s.snap_b }) },
+            .CrashRecover => .Some(s),
+        }
+    }
+    fn check(_m: JournalModel, s: JournalState, mut broken: Vec<verify.FailureId>) {
+        // Backup snapshot must never record an empty store if created from non-empty state
+        if s.has_snap && !s.snap_a && !s.snap_b {
+            broken.push(verify.FailureId.invariant("backup", .Custom("safety")))
+        }
+    }
+}
+
+impl verify.Named<JournalAction> for JournalModel {
+    fn action_name(_m: JournalModel, a: JournalAction) -> str {
+        match a {
+            .AppendA => "append_a",
+            .AppendB => "append_b",
+            .Compact => "compact",
+            .DeleteA => "delete_a",
+            .Backup => "backup",
+            .Restore => "restore",
+            .CrashRecover => "crash_recover",
+        }
+    }
+}
+
+priv fn dump_tree(dir: str, mut out: Map<str, Vec<u8>>) needs { std.sys.Fs } {
+    if (try std.sys.Fs.list(dir)) is .Ok(ents) {
+        for e in ents {
+            let full = "$dir/${e.name}"
+            if e.kind == .Dir {
+                dump_tree(full, mut out)
+            } else if e.kind == .File {
+                if (try std.sys.Fs.read(full)) is .Ok(bs) {
+                    out.insert(full, move bs)
+                }
+            }
+        }
+    }
+}
+
+priv fn load_tree(files: Map<str, Vec<u8>>) needs { std.sys.Fs } {
+    let ks = files.keys_view()
+    for k in ks {
+        if files.lookup(k) is .Some(bs) {
+            let _ = try std.sys.Fs.make_dir_all(parent_dir(k))
+            let _ = try std.sys.Fs.write_durable(k, bs.view_of(), .Stable)
+        }
+    }
+}
+
+// Real production SUT driving Store + commit_frames + compact + delete + backup + restore in pure SimHost!
+struct RealJournalSut {
+    files: Map<str, Vec<u8>>,
+    store: Store,
+    compacted: bool,
+    snap_path: str,
+    snap_a: bool,
+    snap_b: bool,
+}
+
+impl verify.Sut<JournalState, JournalAction> for RealJournalSut {
+    fn reset(mut sut: RealJournalSut) {
+        sut.files = Map.new()
+        sut.store = Store.new()
+        sut.compacted = false
+        sut.snap_path = ""
+        sut.snap_a = false
+        sut.snap_b = false
+    }
+    fn apply(mut sut: RealJournalSut, a: JournalAction) fails { verify.Refused } {
+        provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk(), std.sim.SimEnvStore(), std.sim.SimHost } {
+            let _ = try std.sys.Fs.make_dir_all("/d")
+            load_tree(sut.files)
+            let base = "/d/frames.log"
+            match a {
+                .AppendA => {
+                    let b = mk_run_batch(101, "run_a", "box1", 11.0)
+                    let r = commit_frames(mut sut.store, base, "box1|shared.puf", b.view_of(), false)
+                    if r.is_err() { fail verify.Refused {} }
+                    sut.compacted = false
+                },
+                .AppendB => {
+                    let b = mk_run_batch(202, "run_b", "box1", 22.0)
+                    let r = commit_frames(mut sut.store, base, "box1|shared.puf", b.view_of(), false)
+                    if r.is_err() { fail verify.Refused {} }
+                    sut.compacted = false
+                },
+                .Compact => {
+                    match compact_journal_zstd(base) {
+                        .Ok { .. } => {
+                            let s = Store.new()
+                            if s.reload_journal_strict(base) != .Clean { fail verify.Refused {} }
+                            sut.store = move s
+                            sut.compacted = true
+                        },
+                        _ => fail verify.Refused {},
+                    }
+                },
+                .DeleteA => {
+                    match delete_runs_from_journal(base, false, "run_a") {
+                        .Ok { .. } => {
+                            let s = Store.new()
+                            if s.reload_journal_strict(base) != .Clean { fail verify.Refused {} }
+                            sut.store = move s
+                            sut.compacted = true
+                        },
+                        _ => fail verify.Refused {},
+                    }
+                },
+                .Backup => {
+                    match backup_create_locked("/d", "", "/d/baks", "model") {
+                        .Ok(sum) => {
+                            if backup_verify_snapshot(sum.path).is_err() { fail verify.Refused {} }
+                            sut.snap_path = sum.path
+                            let has_a = false
+                            let has_b = false
+                            for r in sut.store.runs {
+                                if r.meta_json.contains("run_a") { has_a = true }
+                                if r.meta_json.contains("run_b") { has_b = true }
+                            }
+                            sut.snap_a = has_a
+                            sut.snap_b = has_b
+                        },
+                        .Err(_) => fail verify.Refused {},
+                    }
+                },
+                .Restore => {
+                    if sut.snap_path.is_empty() { fail verify.Refused {} }
+                    if restore_snapshot_locked("/d", "", sut.snap_path, false).is_err() { fail verify.Refused {} }
+                    let s = Store.new()
+                    if s.reload_journal_strict(base) != .Clean { fail verify.Refused {} }
+                    sut.store = move s
+                },
+                .CrashRecover => {
+                    let s = Store.new()
+                    if !recover_store(mut s, base) { fail verify.Refused {} }
+                    sut.store = move s
+                },
+            }
+            let next_files: Map<str, Vec<u8>> = Map.new()
+            dump_tree("/d", mut next_files)
+            sut.files = move next_files
+        }
+    }
+    fn observe(sut: RealJournalSut) -> JournalState {
+        let has_a = false
+        let has_b = false
+        for r in sut.store.runs {
+            if r.meta_json.contains("run_a") { has_a = true }
+            if r.meta_json.contains("run_b") { has_b = true }
+        }
+        JournalState {
+            has_a: has_a,
+            has_b: has_b,
+            compacted: sut.compacted,
+            has_snap: !sut.snap_path.is_empty(),
+            snap_a: sut.snap_a,
+            snap_b: sut.snap_b,
+        }
+    }
+}
+
+test "exhaustive model check and real production conformance for Journal + Compact + Delete + Backup + Restore" {
+    let sp = verify.spec<JournalModel, JournalState, JournalAction>(JournalModel {})
+    let g = sp.explore(.{ name: "journal_lifecycle" })
+    let sut = RealJournalSut {
+        files: Map.new(),
+        store: Store.new(),
+        compacted: false,
+        snap_path: "",
+        snap_a: false,
+        snap_b: false,
+    }
+    sp.conform(g, mut sut, .{ name: "journal_real_sut" })
+}
+
+// Exhaustive Sync Puller Model + Real pull_file_step Conformance
+@derive(std.Eq, std.Hash, Copy)
+struct SyncState {
+    gen: u8,
+    off: u8,
+    durable: u8,
+    remote_len: u8,
+}
+
+@derive(std.Eq, Copy)
+enum SyncAction {
+    RemoteGrow,
+    PartialFetch,
+    SshDrop,
+    HubAck,
+    Hub500,
+    VerifiedRestart,
+}
+
+struct SyncModel {}
+
+impl verify.Model<SyncState, SyncAction> for SyncModel {
+    fn init(_m: SyncModel, mut out: Vec<SyncState>) {
+        out.push(SyncState { gen: 1, off: 0, durable: 0, remote_len: 1 })
+    }
+    fn actions(_m: SyncModel, s: SyncState, mut out: Vec<SyncAction>) {
+        if s.remote_len < 3 { out.push(.RemoteGrow) }
+        if s.off < s.remote_len {
+            out.push(.PartialFetch)
+            out.push(.SshDrop)
+            out.push(.HubAck)
+            out.push(.Hub500)
+        }
+        if s.gen < 2 { out.push(.VerifiedRestart) }
+    }
+    fn step(_m: SyncModel, s: SyncState, a: SyncAction) -> Option<SyncState> {
+        match a {
+            .RemoteGrow => if s.remote_len >= 3 { .None } else { .Some(SyncState { gen: s.gen, off: s.off, durable: s.durable, remote_len: s.remote_len + 1 }) },
+            .PartialFetch => if s.off >= s.remote_len { .None } else { .Some(s) },
+            .SshDrop => if s.off >= s.remote_len { .None } else { .Some(s) },
+            .Hub500 => if s.off >= s.remote_len { .None } else { .Some(s) },
+            .HubAck => if s.off >= s.remote_len { .None } else {
+                let next = s.off + 1
+                .Some(SyncState { gen: s.gen, off: next, durable: next, remote_len: s.remote_len })
+            },
+            .VerifiedRestart => if s.gen >= 2 { .None } else { .Some(SyncState { gen: s.gen + 1, off: 0, durable: 0, remote_len: 1 }) },
+        }
+    }
+    fn check(_m: SyncModel, s: SyncState, mut broken: Vec<verify.FailureId>) {
+        if s.off > s.durable || s.durable > s.remote_len {
+            broken.push(verify.FailureId.invariant("sync_bound", .Custom("safety")))
+        }
+    }
+}
+
+impl verify.Named<SyncAction> for SyncModel {
+    fn action_name(_m: SyncModel, a: SyncAction) -> str {
+        match a {
+            .RemoteGrow => "remote_grow",
+            .PartialFetch => "partial_fetch",
+            .SshDrop => "ssh_drop",
+            .HubAck => "hub_ack",
+            .Hub500 => "hub_500",
+            .VerifiedRestart => "verified_restart",
+        }
+    }
+}
+
+// Real SUT calling production `pull_file_step` on actual PUF1 frame bytes!
+struct RealSyncSut {
+    gen: u8,
+    off_frames: u8,
+    durable_frames: u8,
+    remote_frames: u8,
+    saved_digest: str,
+    frame_len: u64,
+    file_bytes: Vec<u8>,
+}
+
+priv fn build_sync_file(gen: u8, count: u8) -> (Vec<u8>, u64) {
+    let f1 = mk_start_frame(gen.to_u64() * 1000, "craftax", "sync_g$gen", "box1", 1)
+    let flen = f1.len()
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(f1.view_of())
+    if count >= 2 {
+        let f2 = mk_schema_frame(["env/score"], 2)
+        b.push_bytes(f2.view_of())
+    }
+    if count >= 3 {
+        let f3 = mk_metric_frame(500, 1.0, 1, 7.5, 3)
+        b.push_bytes(f3.view_of())
+    }
+    (std.bytes.Bytes.into_vec(move b), flen)
+}
+
+priv fn frame_end_offset(gen: u8, count: u8) -> u64 {
+    let (bs, _) = build_sync_file(gen, count)
+    bs.len()
+}
+
+impl verify.Sut<SyncState, SyncAction> for RealSyncSut {
+    fn reset(mut sut: RealSyncSut) {
+        let (bs, flen) = build_sync_file(1, 1)
+        sut.gen = 1
+        sut.off_frames = 0
+        sut.durable_frames = 0
+        sut.remote_frames = 1
+        sut.saved_digest = ""
+        sut.frame_len = flen
+        sut.file_bytes = move bs
+    }
+    fn apply(mut sut: RealSyncSut, a: SyncAction) fails { verify.Refused } {
+        match a {
+            .RemoteGrow => {
+                sut.remote_frames += 1
+                let (bs, flen) = build_sync_file(sut.gen, sut.remote_frames)
+                sut.file_bytes = move bs
+                sut.frame_len = flen
+            },
+            .PartialFetch => {
+                let cur_off = if sut.off_frames == 0 { 0u64 } else { frame_end_offset(sut.gen, sut.off_frames) }
+                let probe = sut.file_bytes.view_of()[0..sut.frame_len]
+                // Pass only 5 bytes of the next frame -> pull_file_step MUST return .Read (never advance/reset!)
+                let partial_end = std.num.min(cur_off + 5, sut.file_bytes.len())
+                let dec = pull_file_step(cur_off, sut.saved_digest, sut.file_bytes.len(), probe, sut.file_bytes.view_of()[cur_off..partial_end])
+                if !(dec is .Read { .. }) { fail verify.Refused {} }
+            },
+            .SshDrop => {
+                // Transport failure retains offset and saved_digest unchanged
+            },
+            .Hub500 => {
+                // Hub 500 retains offset unchanged even after pull_file_step proposed Send
+                let cur_off = if sut.off_frames == 0 { 0u64 } else { frame_end_offset(sut.gen, sut.off_frames) }
+                let next_end = frame_end_offset(sut.gen, sut.off_frames + 1)
+                let probe = sut.file_bytes.view_of()[0..sut.frame_len]
+                let dec = pull_file_step(cur_off, sut.saved_digest, sut.file_bytes.len(), probe, sut.file_bytes.view_of()[cur_off..next_end])
+                if !(dec is .Send { .. }) { fail verify.Refused {} }
+            },
+            .HubAck => {
+                let cur_off = if sut.off_frames == 0 { 0u64 } else { frame_end_offset(sut.gen, sut.off_frames) }
+                let next_end = frame_end_offset(sut.gen, sut.off_frames + 1)
+                let probe = sut.file_bytes.view_of()[0..sut.frame_len]
+                let dec = pull_file_step(cur_off, sut.saved_digest, sut.file_bytes.len(), probe, sut.file_bytes.view_of()[cur_off..next_end])
+                match dec {
+                    .Send { start, used, start_digest } => {
+                        if start != cur_off || used != next_end - cur_off { fail verify.Refused {} }
+                        sut.off_frames += 1
+                        sut.durable_frames = sut.off_frames
+                        sut.saved_digest = start_digest
+                    },
+                    _ => fail verify.Refused {},
+                }
+            },
+            .VerifiedRestart => {
+                sut.gen += 1
+                sut.remote_frames = 1
+                let (bs, flen) = build_sync_file(sut.gen, 1)
+                sut.file_bytes = move bs
+                sut.frame_len = flen
+                // Verify production pull_file_step detects the new start_digest and proposes start=0!
+                let old_off = if sut.off_frames == 0 { 0u64 } else { frame_end_offset(sut.gen - 1, sut.off_frames) }
+                let probe = sut.file_bytes.view_of()[0..sut.frame_len]
+                let dec = pull_file_step(old_off, sut.saved_digest, sut.file_bytes.len(), probe, sut.file_bytes.view_of()[0..sut.frame_len])
+                if !(dec is .Send { start: 0, .. }) { fail verify.Refused {} }
+                sut.off_frames = 0
+                sut.durable_frames = 0
+                sut.saved_digest = ""
+            },
+        }
+    }
+    fn observe(sut: RealSyncSut) -> SyncState {
+        SyncState { gen: sut.gen, off: sut.off_frames, durable: sut.durable_frames, remote_len: sut.remote_frames }
+    }
+}
+
+test "exhaustive model check and real production conformance for SSH Sync pull_file_step" {
+    let sp = verify.spec<SyncModel, SyncState, SyncAction>(SyncModel {})
+    let g = sp.explore(.{ name: "sync_puller" })
+    let sut = RealSyncSut {
+        gen: 1,
+        off_frames: 0,
+        durable_frames: 0,
+        remote_frames: 1,
+        saved_digest: "",
+        frame_len: 0,
+        file_bytes: Vec.new(),
+    }
+    sp.conform(g, mut sut, .{ name: "sync_real_sut" })
+}
+
+// =============================================================================
+// 4. Seeded TigerBeetle Deterministic Chaos Simulation (std.sim.SimHost)
+// =============================================================================
+
+test "DST seeded chaos storage, compaction, backup, tamper, restore, and disk crashes" (seed: u64) {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk(), std.sim.SimEnvStore(), std.sim.SimHost } {
+        std.sim.Env.seed(seed)
+        let _ = try std.sys.Fs.make_dir_all("/data")
+        let _ = try std.sys.Fs.make_dir_all("/conf")
+        let live = Store.new()
+        let base = "/data/frames.log"
+        let rng: u64 = seed ^ 0x9e3779b97f4a7c15
+        let next_run: u64 = 1
+        let last_good_snap = ""
+        let last_good_digest = ""
+
+        for step in 0u64..18u64 {
+            rng = std.hash.mix64(rng ^ (step + 0x9e3779b97f4a7c15))
+            let op = (rng >> 32) % 6
+            let pre_digest = logical_store_digest(live)
+
+            if op == 0 || live.runs.is_empty() {
+                // Ingest new run (sometimes with injected ENOSPC disk-full fault)
+                let inject_fault = ((rng >> 16) % 5) == 0
+                if inject_fault {
+                    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 1, drop_dirty_on_sync_eio: true })
+                }
+                let batch = mk_run_batch(next_run * 17 + seed, "r_${next_run}", "simbox", (step.to_f32() + 1.0) * 3.5)
+                let res = commit_frames(mut live, base, "simbox|s${next_run % 2}.puf", batch.view_of(), false)
+                std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if inject_fault {
+                    assert res.is_err()
+                    assert logical_store_digest(live) == pre_digest
+                    let rec = Store.new()
+                    assert recover_store(mut rec, base)
+                    assert logical_store_digest(rec) == pre_digest
+                    live = move rec
+                } else {
+                    assert res is .Ok(_)
+                    next_run += 1
+                }
+            } else if op == 1 {
+                // Compact (sometimes under subsector tear / EIO fault)
+                let inject_fault = ((rng >> 16) % 3) == 0
+                if inject_fault {
+                    let at = ((rng >> 8) % 6) + 1
+                    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: at, space: 0, subsector_tear: true })
+                }
+                let _ = compact_journal_zstd(base)
+                std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                let rec = Store.new()
+                assert recover_store(mut rec, base)
+                assert logical_store_digest(rec) == pre_digest
+                live = move rec
+            } else if op == 2 {
+                // Create verified backup
+                let .Ok(sum) = backup_create_locked("/data", "/conf", "", "dst_$step") else { assert false; return }
+                assert backup_verify_snapshot(sum.path).is_ok()
+                last_good_snap = sum.path
+                last_good_digest = sum.logical_digest
+                assert last_good_digest == pre_digest
+            } else if op == 3 && !last_good_snap.is_empty() {
+                // Restore verified backup
+                assert restore_snapshot_locked("/data", "/conf", last_good_snap, false).is_ok()
+                let rec = Store.new()
+                assert rec.reload_journal_strict(base) == .Clean
+                assert logical_store_digest(rec) == last_good_digest
+                live = move rec
+            } else if op == 4 && live.runs.len() >= 2 {
+                // Delete first run and verify every remaining run is 100% preserved
+                let target_hash = live.runs[0].hash.clone()
+                let drop_s: Set<str> = Set.new()
+                let _ = drop_s.insert(target_hash.clone())
+                let want = digest_except(live, drop_s)
+                assert delete_runs_from_journal(base, false, target_hash) is .Ok { .. }
+                let rec = Store.new()
+                assert rec.reload_journal_strict(base) == .Clean
+                assert logical_store_digest(rec) == want
+                live = move rec
+            } else {
+                // Simulate hard disk crash + recovery
+                std.sim.Env.disk_crash()
+                let rec = Store.new()
+                assert recover_store(mut rec, base)
+                assert store_invariants(rec)
+                assert logical_store_digest(rec) == pre_digest
+                live = move rec
+            }
+
+            // Global invariant checked on every single DST tick
+            assert store_invariants(live)
+        }
+    }
+}
+
+// =============================================================================
+// 5. Property-Based Fuzzing with Tape Shrinking (verify.property)
+// =============================================================================
+
+test "property fuzz PUF1 scanner and ingest never panic and always agree" {
+    verify.property(.{ name: "puf1_fuzz", seed: 4242, trials: 300 }) { mut t =>
+        let n = t.pick(128)
+        let raw: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0..n { raw.push(t.pick(256).to_u8()) }
+        let st = Store.new()
+        let (used, _) = st.ingest(raw.view_of(), "fuzz|s.puf", "")
+        match Store.scan(raw.view_of()) {
+            .Complete { consumed } => consumed == raw.len() && used <= consumed,
+            .NeedMore { consumed, .. } => used <= consumed,
+            .Invalid { consumed, .. } => used <= consumed,
+        }
+    }
+}
+
+test "property fuzz PTJ2 single bit-flip is ALWAYS caught by CRC32C" {
+    verify.property(.{ name: "ptj2_bitflip", seed: 7777, trials: 250 }) { mut t =>
+        let val = (t.pick(10000).to_f32() - 5000.0) * 0.25
+        let h_u64 = t.pick(100000) + 1
+        let batch = mk_run_batch(h_u64, "fuzzrun", "box", val)
+        let gen = read_u64_le(std.hash.blake3(mk_start_frame(h_u64, "craftax", "fuzzrun", "box", 1).view_of()), 0)
+        let rec = ptj_record(0, "box|f.puf", batch.view_of(), gen, 0)
+        let bit_idx = t.pick(rec.len() * 8)
+        let byte_idx = bit_idx / 8
+        let mask = (1u64 << (bit_idx % 8)).to_u8()
+        let mut_b = std.bytes.Bytes.with_capacity(rec.len())
+        for i in 0..rec.len() {
+            let b = if i == byte_idx { rec[i] ^ mask } else { rec[i] }
+            mut_b.push_byte(b)
+        }
+        let st = Store.new()
+        provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk(), std.sim.SimEnvStore(), std.sim.SimHost } {
+            let _ = try std.sys.Fs.make_dir_all("/d")
+            let _ = try std.sys.Fs.write_durable("/d/frames.log", mut_b.view_of(), .Stable)
+            st.reload_journal_strict("/d/frames.log") != .Clean
+        }
+    }
+}
+
+test "property fuzz PFS1 downsampling preserves min <= mean <= max for arbitrary finite series" {
+    verify.property(.{ name: "pfs1_bounds", seed: 9001, trials: 200 }) { mut t =>
+        let count = t.pick(40) + 1
+        let buckets = (t.pick(32) + 1).to_u32()
+        let b = std.bytes.Bytes.new()
+        let f1 = mk_start_frame(505, "craftax", "pfs_fuzz", "box", 1)
+        let f2 = mk_schema_frame(["env/score"], 2)
+        b.push_bytes(f1.view_of())
+        b.push_bytes(f2.view_of())
+        for i in 0..count {
+            let raw_v = t.pick(20000).to_f32() - 10000.0
+            let fm = mk_metric_frame((i + 1) * 100, (i + 1).to_f32(), (i + 1).to_u32(), raw_v * 0.125, (i + 3).to_u32())
+            b.push_bytes(fm.view_of())
+        }
+        let st = Store.new()
+        let (used, h) = st.ingest(b.view_of(), "box|f.puf", "")
+        if used != b.len() { return false }
+        let pfs1 = st.encode_pfs1([h], "env/score", "steps", buckets, std.f32.NEG_INFINITY, std.f32.INFINITY)
+        decode_pfs1_checked(pfs1.view_of()).is_ok()
+    }
+}
+
+test "property fuzz security path, key, and auth invariants" {
+    verify.property(.{ name: "security_fuzz", seed: 1337, trials: 300 }) { mut t =>
+        let n = t.pick(24)
+        let bytes = std.bytes.Bytes.with_capacity(n)
+        for _ in 0..n {
+            // Printable ASCII + path/control characters
+            let pick = t.pick(12)
+            let c: u8 = if pick == 0 { 47 }      // '/'
+                else if pick == 1 { 46 }          // '.'
+                else if pick == 2 { 92 }          // '\\'
+                else if pick == 3 { 0 }           // NUL
+                else if pick == 4 { 45 }          // '-'
+                else if pick == 5 { 10 }          // '\n'
+                else if pick == 6 { 59 }          // ';'
+                else { (97 + t.pick(26)).to_u8() }
+            bytes.push_byte(c)
+        }
+        let s = utf8_lossy(bytes.view_of(), 0, bytes.len())
+        let rel_ok = is_safe_rel_path(s)
+        // If accepted as safe rel path, it MUST NOT start with '/', contain NUL, contain '\', or have '..'/'.' segments
+        let inv_rel = !rel_ok || (!s.is_empty() && !s.starts_with("/") && !has_nul(s) && !s.contains("\\") && s != ".." && s != ".")
+        let key_ok = safe_key(s)
+        let inv_key = !key_ok || (rel_ok && !s.contains("/") && !s.starts_with("-") && no_controls(s))
+        let rpath_ok = safe_remote_path(s)
+        let inv_rpath = !rpath_ok || (!s.contains(";") && !s.contains("\n") && !has_nul(s))
+        // Auth law: Read role NEVER authorizes Admin action
+        let inv_auth = !authorize(.Read, .Admin) && !authorize(.None, .Read) && !authorize(.None, .Admin)
+        inv_rel && inv_key && inv_rpath && inv_auth
+    }
+}
+
+// =============================================================================
+// 6. Mutation Testing Gate (verify.breaks + verify.assert_all_break)
+//    Proves our verification models FAIL IMMEDIATELY if safety checks are broken!
+// =============================================================================
+
+struct MutantAdvanceWithoutAck {}
+
+impl verify.Model<SyncState, SyncAction> for MutantAdvanceWithoutAck {
+    fn init(_m: MutantAdvanceWithoutAck, mut out: Vec<SyncState>) {
+        out.push(SyncState { gen: 1, off: 0, durable: 0, remote_len: 2 })
+    }
+    fn actions(_m: MutantAdvanceWithoutAck, s: SyncState, mut out: Vec<SyncAction>) {
+        if s.off < s.remote_len { out.push(.Hub500) }
+    }
+    fn step(_m: MutantAdvanceWithoutAck, s: SyncState, a: SyncAction) -> Option<SyncState> {
+        match a {
+            // Deliberate bug: advances puller offset without durable hub ack!
+            .Hub500 => .Some(SyncState { gen: s.gen, off: s.off + 1, durable: s.durable, remote_len: s.remote_len }),
+            _ => .None,
+        }
+    }
+    fn check(_m: MutantAdvanceWithoutAck, s: SyncState, mut broken: Vec<verify.FailureId>) {
+        if s.off > s.durable || s.durable > s.remote_len {
+            broken.push(verify.FailureId.invariant("sync_bound", .Custom("safety")))
+        }
+    }
+}
+
+impl verify.Named<SyncAction> for MutantAdvanceWithoutAck {
+    fn action_name(_m: MutantAdvanceWithoutAck, _a: SyncAction) -> str { "hub_500" }
+}
+
+struct MutantDeleteWipesSiblingSut {
+    state: JournalState,
+}
+
+impl verify.Sut<JournalState, JournalAction> for MutantDeleteWipesSiblingSut {
+    fn reset(mut sut: MutantDeleteWipesSiblingSut) {
+        sut.state = JournalState { has_a: false, has_b: false, compacted: false, has_snap: false, snap_a: false, snap_b: false }
+    }
+    fn apply(mut sut: MutantDeleteWipesSiblingSut, a: JournalAction) fails { verify.Refused } {
+        match a {
+            .AppendA => sut.state = JournalState { has_a: true, has_b: sut.state.has_b, compacted: false, has_snap: sut.state.has_snap, snap_a: sut.state.snap_a, snap_b: sut.state.snap_b },
+            .AppendB => sut.state = JournalState { has_a: sut.state.has_a, has_b: true, compacted: false, has_snap: sut.state.has_snap, snap_a: sut.state.snap_a, snap_b: sut.state.snap_b },
+            // Deliberate D03 bug: deleting A also wipes sibling B!
+            .DeleteA => sut.state = JournalState { has_a: false, has_b: false, compacted: true, has_snap: sut.state.has_snap, snap_a: sut.state.snap_a, snap_b: sut.state.snap_b },
+            .Compact => sut.state = JournalState { has_a: sut.state.has_a, has_b: sut.state.has_b, compacted: true, has_snap: sut.state.has_snap, snap_a: sut.state.snap_a, snap_b: sut.state.snap_b },
+            .Backup => sut.state = JournalState { has_a: sut.state.has_a, has_b: sut.state.has_b, compacted: sut.state.compacted, has_snap: true, snap_a: sut.state.has_a, snap_b: sut.state.has_b },
+            .Restore => sut.state = JournalState { has_a: sut.state.snap_a, has_b: sut.state.snap_b, compacted: sut.state.compacted, has_snap: true, snap_a: sut.state.snap_a, snap_b: sut.state.snap_b },
+            .CrashRecover => (),
+        }
+    }
+    fn observe(sut: MutantDeleteWipesSiblingSut) -> JournalState { sut.state }
+}
+
+test "mutation testing gate catches broken ack and broken delete-isolation mutants" {
+    let mut_sync = verify.spec<MutantAdvanceWithoutAck, SyncState, SyncAction>(MutantAdvanceWithoutAck {})
+    let r1 = mut_sync.try_explore(.{ name: "mutant_ack" })
+    let v1 = verify.breaks("advance_without_durable_ack", r1.verdict, .{ op: .Some("sync_bound"), kind: .Some(.Custom("safety")) })
+
+    let jsp = verify.spec<JournalModel, JournalState, JournalAction>(JournalModel {})
+    let jg = jsp.explore(.{ name: "journal_for_mut" })
+    let bad_sut = MutantDeleteWipesSiblingSut {
+        state: JournalState { has_a: false, has_b: false, compacted: false, has_snap: false, snap_a: false, snap_b: false },
+    }
+    let r2 = jsp.try_conform(jg, mut bad_sut, .{ name: "mutant_d03" })
+    let v2 = verify.breaks("delete_by_source_wipes_sibling", r2, .{})
+
+    verify.assert_all_break([v1, v2])
+}

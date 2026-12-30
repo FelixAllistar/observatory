@@ -18,13 +18,20 @@ pub struct CliCtx {
     pub eval_allow: str,
 }
 
-priv fn load_cli_ctx() -> CliCtx needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process } {
+priv fn load_cli_ctx() -> Option<CliCtx> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Stdio } {
     let home = env_or("HOME", ".")
     let self_raw = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "$home/.local/bin/puffertel" }
     let self_bin = std.sys.Fs.resolve(self_raw) catch { std.sys.IoError { .. } => self_raw.clone() }
     let repo_root = std.path.parent(self_bin) catch { NotFound => "." }
-    let settings = ensure_config(home)
+    let .Some(settings) = ensure_config(home) else {
+        std.sys.Stdio.eprintln("Invalid or unavailable configuration in $home/.config/puffertel/config")
+        return .None
+    }
     let port_s = env_or("PUF_PORT", settings.lookup("port") ?? "8420")
+    if !valid_port(port_s) {
+        std.sys.Stdio.eprintln("Invalid port: $port_s")
+        return .None
+    }
     let port = (std.num.parse_u64(port_s) catch { std.Malformed { .. } => 8420, std.Overflow { .. } => 8420 }).to_u16()
     let base_share = "$home/.local/share/puffertel"
     let data_dir = settings.lookup("data") ?? "$base_share/data"
@@ -40,7 +47,7 @@ priv fn load_cli_ctx() -> CliCtx needs { std.sys.Fs, std.sys.Env, std.sys.Random
     if !(std.sys.Fs.exists(boxes_path) catch { std.sys.IoError { .. } => false }) {
         let _ = try std.sys.Fs.write(boxes_path, Vec.new())
     }
-    CliCtx {
+    .Some(CliCtx {
         home: home,
         self_bin: self_bin,
         repo_root: repo_root,
@@ -56,7 +63,7 @@ priv fn load_cli_ctx() -> CliCtx needs { std.sys.Fs, std.sys.Env, std.sys.Random
         checkpoints_dir: ckpt_dir,
         socket_path: settings.lookup("socket") ?? "/tmp/puffer_tel.sock",
         eval_allow: settings.lookup("eval_allow") ?? "",
-    }
+    })
 }
 
 priv fn read_pid_file(path: str) -> Option<u64> needs { std.sys.Fs } {
@@ -186,7 +193,7 @@ priv fn parse_ssh_uri(uri: str) -> Option<(str, str, str)> {
     .Some((host.clone(), port_s.clone(), path.clone()))
 }
 
-priv fn safe_ssh_host(s: str) -> bool {
+pub fn safe_ssh_host(s: str) -> bool {
     if s.is_empty() || s.len() > 256 { return false }
     let first = s.byte(0)
     let ok0 = (first >= 48 && first <= 57) || (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95
@@ -365,21 +372,24 @@ priv fn cli_add_or_remove_box(ctx: CliCtx, adding: bool, args: Vec<str>) -> u8 n
         let port_s = args[2]
         let rpath = args[3]
         new_key = if args.len() >= 5 { args[4].clone() } else { "" }
-        if !safe_ssh_host(host) || !rpath.starts_with("/") || !safe_remote_path(rpath) || new_key.contains("\n") {
-            std.sys.Stdio.eprintln("Invalid box host, port, or remote path")
+        if !safe_ssh_host(host) || !valid_port(port_s) || !rpath.starts_with("/") || !safe_remote_path(rpath) || !valid_key_path(new_key) {
+            std.sys.Stdio.eprintln("Invalid box host, port, key path, or remote path")
             return 2
-        }
-        for i in 0..port_s.len() {
-            let b = port_s.byte(i)
-            if b < 48 || b > 57 {
-                std.sys.Stdio.eprintln("Invalid SSH port: $port_s")
-                return 2
-            }
         }
         new_uri = "ssh://$host:$port_s$rpath"
     }
     let _ = stop_pid_file("${ctx.state_dir}/box-$name.pid", ctx.self_bin)
+    let .Ok(guard) = try std.sys.Fs.lock_path(ctx.boxes_path) else {
+        std.sys.Stdio.eprintln("Failed locking ${ctx.boxes_path}")
+        return 1
+    }
+    defer std.sys.Fs.Lock.release(move guard)
+    let .Ok(raw_boxes) = try optional_text(ctx.boxes_path) else {
+        std.sys.Stdio.eprintln("Failed reading ${ctx.boxes_path}")
+        return 1
+    }
     let boxes = load_boxes(ctx.boxes_path)
+    let _ = raw_boxes
     let out = std.bytes.Bytes.new()
     for i in 0..boxes.len() {
         let b = boxes[i]
@@ -397,7 +407,10 @@ priv fn cli_add_or_remove_box(ctx: CliCtx, adding: bool, args: Vec<str>) -> u8 n
             out.push_str("$name $new_uri $new_key\n")
         }
     }
-    let _ = try std.sys.Fs.write(ctx.boxes_path, std.bytes.Bytes.into_vec(move out))
+    if (try std.sys.Fs.write(ctx.boxes_path, std.bytes.Bytes.into_vec(move out))).is_err() {
+        std.sys.Stdio.eprintln("Failed persisting ${ctx.boxes_path}")
+        return 1
+    }
     if adding {
         let _ = cli_start(ctx, Vec.new())
         if pid_file_alive("${ctx.state_dir}/box-$name.pid", ctx.self_bin) is .Some(pid) {
@@ -469,6 +482,10 @@ priv fn cli_launch(ctx: CliCtx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sy
         std.path.parent(p1) catch { NotFound => "/workspace" }
     }
     let key = expand_tilde(b.key, ctx.home)
+    if !safe_ssh_host(host) || !valid_port(ssh_port) || !valid_key_path(key) || !safe_key(name_tag) {
+        std.sys.Stdio.eprintln("Invalid SSH target, key path, or --name tag")
+        return 2
+    }
 
     if !cfg_arg.is_empty() {
         if !(std.sys.Fs.exists(cfg_arg) catch { std.sys.IoError { .. } => false }) {
@@ -493,6 +510,7 @@ priv fn cli_launch(ctx: CliCtx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sy
         }
         std.sys.arg(mut scmd, "-P")
         std.sys.arg(mut scmd, ssh_port)
+        std.sys.arg(mut scmd, "--")
         std.sys.arg(mut scmd, cfg_arg)
         std.sys.arg(mut scmd, "$host:$rcfg")
         let sres = try std.sys.Process.run_status(scmd)
@@ -518,6 +536,7 @@ priv fn cli_launch(ctx: CliCtx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sy
     }
     std.sys.arg(mut cmd, "-p")
     std.sys.arg(mut cmd, ssh_port)
+    std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, host)
     std.sys.arg(mut cmd, remote_script)
     let res = try std.sys.Process.run_status(cmd)
@@ -667,12 +686,12 @@ priv fn cli_demo(ctx: CliCtx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.
         let host_s = "demo-box"
         let batch = std.bytes.Bytes.new()
 
-        // Frame 1: RUN_START
+        // Frame 1: RUN_START (bytes 6..7 = 0x7a, 0x5e so MSB-first hex_encode starts with "5e7a")
         let p1 = std.bytes.Bytes.new()
-        p1.push_byte(94)  // 0x5e
-        p1.push_byte(122) // 0x7a
-        p1.push_u16_le((ri + 1).to_u16())
         p1.push_u32_le(((now_ns / 1000) % 4294967295).to_u32())
+        p1.push_u16_le((ri + 1).to_u16())
+        p1.push_byte(122) // 0x7a
+        p1.push_byte(94)  // 0x5e
         p1.push_u64_le(now_ns + ri * 1000)
         p1.push_u16_le(env_s.len().to_u16())
         p1.push_u16_le(rid.len().to_u16())
@@ -765,7 +784,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Ne
     if cmd == "serve" {
         return run_server(rest)
     }
-    let ctx = load_cli_ctx()
+    let .Some(ctx) = load_cli_ctx() else { return 1 }
     if cmd == "start" || cmd == "web" {
         if !cli_start(ctx, rest) { return 1 }
         let _ = try std.sys.Stdio.write_out("http://127.0.0.1:${ctx.port}\n")
@@ -780,18 +799,18 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Ne
     if cmd == "logs" {
         return cli_logs(ctx)
     }
+    if cmd == "backup" {
+        return cli_backup(ctx, rest)
+    }
+    if cmd == "restore" {
+        return cli_restore(ctx, rest)
+    }
     if cmd == "compact" {
         let was_running = pid_file_alive("${ctx.state_dir}/server.pid", ctx.self_bin).is_some()
         if was_running && !cli_stop(ctx) { return 1 }
-        let jpath = "${ctx.data_dir}/frames.log"
-        let (raw_in, zst_out) = compact_journal_zstd(jpath)
-        if raw_in == 0 {
-            let _ = try std.sys.Stdio.write_out("Nothing new to compact in $jpath\n")
-        } else {
-            let _ = try std.sys.Stdio.write_out("Compacted $raw_in raw bytes -> $zst_out bytes in $jpath.zst\n")
-        }
+        let rc = maintenance(ctx.data_dir, ctx.conf_dir, "compact", rest)
         if was_running { let _ = cli_start(ctx, Vec.new()) }
-        return 0
+        return rc
     }
     if cmd == "clear-demo" || cmd == "delete-run" {
         let is_demo = cmd == "clear-demo"
@@ -802,15 +821,9 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Ne
         }
         let was_running = pid_file_alive("${ctx.state_dir}/server.pid", ctx.self_bin).is_some()
         if was_running && !cli_stop(ctx) { return 1 }
-        let jpath = "${ctx.data_dir}/frames.log"
-        let (matched, dropped, kept) = delete_runs_from_journal(jpath, is_demo, target)
-        if matched == 0 {
-            let _ = try std.sys.Stdio.write_out("No matching runs found; journal untouched.\n")
-        } else {
-            let _ = try std.sys.Stdio.write_out("Removed $matched run(s) ($dropped journal records); kept $kept records (backups saved as .bak).\n")
-        }
+        let rc = maintenance(ctx.data_dir, ctx.conf_dir, cmd, rest)
         if was_running { let _ = cli_start(ctx, Vec.new()) }
-        return 0
+        return rc
     }
     if cmd == "add-box" {
         return cli_add_or_remove_box(ctx, true, rest)
@@ -858,6 +871,6 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Ne
     if cmd == "demo" {
         return cli_demo(ctx, rest)
     }
-    let _ = try std.sys.Stdio.write_out("puffertel (100% Blood)\n  puffertel start|stop|status|logs|compact|demo|clear-demo|delete-run|rune|build-win|web|boxes|view|exp|report|query|config|launch|export|token|share\n  puffertel add-box NAME USER@HOST PORT /REMOTE/PUF [KEY] | remove-box NAME\n  puffertel --agent HUB_URL --box NAME --puf-dir DIR --admin-token TOKEN\n")
+    let _ = try std.sys.Stdio.write_out("puffertel (100% Blood)\n  puffertel start|stop|status|logs|compact|backup|restore|demo|clear-demo|delete-run|rune|build-win|web|boxes|view|exp|report|query|config|launch|export|token|share\n  puffertel add-box NAME USER@HOST PORT /REMOTE/PUF [KEY] | remove-box NAME\n  puffertel --agent HUB_URL --box NAME --puf-dir DIR --admin-token TOKEN\n")
     0
 }

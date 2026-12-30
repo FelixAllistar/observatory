@@ -120,7 +120,7 @@ pub fn safe_remote_path(s: str) -> bool {
 }
 
 pub fn safe_key(s: str) -> bool {
-    !s.is_empty() && is_safe_rel_path(s) && !s.contains("/")
+    !s.is_empty() && no_controls(s) && !s.starts_with("-") && is_safe_rel_path(s) && !s.contains("/") && !s.contains(" ")
 }
 
 test "security auth and path rules" {
@@ -143,4 +143,23 @@ test "security auth and path rules" {
     assert !is_contained_root("/tmp/root", "/tmp/root2/a.bin")
     assert safe_remote_path("/workspace/craftax_v4/logs/puf")
     assert !safe_remote_path("/workspace;rm -rf /")
+}
+
+pub fn no_controls(s: str) -> bool {
+    for c in s.chars() { if c < 32 || (c >= 127 && c <= 159) { return false } }
+    true
+}
+
+pub fn decimal_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 48 || s.byte(i) > 57 { return false } }
+    !s.is_empty()
+}
+
+pub fn valid_port(s: str) -> bool {
+    let n = std.num.parse_u64(s) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+    decimal_digits(s) && n > 0 && n <= 65535
+}
+
+pub fn valid_key_path(s: str) -> bool {
+    no_controls(s) && !s.trim().starts_with("-")
 }

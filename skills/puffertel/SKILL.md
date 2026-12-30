@@ -81,8 +81,13 @@ puffertel config show <run_or_ini> [--section train] [--json]
 puffertel config diff <parent_run_or_ini> <child_run_or_ini>
 puffertel config derive <parent_run_or_ini> <out.ini> --run-id <ID> --set train.lr=5e-5 --set ...
 
-# Journal Compression (Blood native Zstd), Remote Box Launch, & Reproducible Publish Export
-puffertel compact                                                    # lossless Blood Zstd compact frames.log -> frames.log.zst
+# Journal Compression (Blood native Zstd PTZ2), Cryptographic Backups, Remote Box Launch, & Reproducible Publish Export
+puffertel compact                                                    # verified pre-compact backup + lossless PTZ2 Zstd compaction
+puffertel backup create [--dest DIR] [--reason TAG]                  # BLAKE3-verified immutable snapshot + full replay verification
+puffertel backup list [--dest DIR]                                   # list completed backup snapshots
+puffertel backup verify <SNAP | --all> [--dest DIR]                  # verify BLAKE3 digests, replay, and min<=mean<=max across all runs
+puffertel backup prune [--keep N] [--dry-run] [--dest DIR]           # prune old snapshots (never removes last verified snapshot)
+puffertel restore <SNAP> [--dry-run] [--dest DIR]                    # verify snapshot -> pre-restore safety backup -> staged atomic restore
 puffertel launch <box> --cmd "<train cmd>" [--config out.ini] [--remote-config /path.ini] [--workdir /dir] [--name tag]
 puffertel export [--env craftax] [--out ./bundle_dir]                # export Mermaid DAG + CSV + reports publish bundle
 ```

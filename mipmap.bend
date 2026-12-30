@@ -72,3 +72,19 @@ def select_level.go(fuel: Nat, +pts: Nat, +target: Nat, +level: Nat) -> Nat:
 
 def select_level(+points: Nat, +target: Nat, fuel: Nat) -> Nat:
     select_level.go(fuel, points, target, 0n)
+
+# Count first so multiplication recurses over samples. The two products
+# are the exact cross-multiplied bounds on the mean, without division.
+def valid(b: MipBucket) -> Bool:
+    match b:
+        case MipB{mn, mx, +sm, +n}:
+            Bool.and(Nat.is_le(1n, n),
+                Bool.and(Nat.is_le(Nat.mul(n, mn), sm), Nat.is_le(sm, Nat.mul(n, mx))))
+
+# A nonempty stream can be folded incrementally or in adjacent chunks.
+def extend(samples: List<&2, Nat>, bucket: MipBucket) -> MipBucket:
+    match samples:
+        case Nil{}:
+            bucket
+        case Con{v, t}:
+            extend(t, merge_bucket(bucket, singleton(v)))

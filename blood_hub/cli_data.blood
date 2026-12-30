@@ -225,7 +225,10 @@ pub fn cli_view(conf_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys
         let _ = std.json.format_pretty(raw) catch {
             std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid JSON in $src"); return 1 }
         }
-        let _ = try std.sys.Fs.write(dest, std.bytes.of_str(raw))
+        if (try std.sys.Fs.write(dest, std.bytes.of_str(raw))).is_err() {
+            std.sys.Stdio.eprintln("Failed writing ViewSpec -> $dest")
+            return 1
+        }
         let _ = try std.sys.Stdio.write_out("Installed ViewSpec -> $dest\n")
         return 0
     }
@@ -241,9 +244,23 @@ pub fn cli_view(conf_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys
             return 2
         }
         let base_json = if (std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }) {
-            std.sys.Fs.read_text(dest) catch { std.sys.IoError { .. } => "{}", std.Malformed { .. } => "{}" }
+            let txt_opt: Option<str> = try std.sys.Fs.read_text(dest)
+            let .Some(txt) = txt_opt else {
+                std.sys.Stdio.eprintln("Cannot read existing ViewSpec $dest")
+                return 1
+            }
+            if (try std.json.Value.parse(txt)).is_err() {
+                std.sys.Stdio.eprintln("Existing ViewSpec is corrupt JSON, refusing overwrite: $dest")
+                return 1
+            }
+            txt
         } else if (std.sys.Fs.exists("$views/global.json") catch { std.sys.IoError { .. } => false }) {
-            std.sys.Fs.read_text("$views/global.json") catch { std.sys.IoError { .. } => "{}", std.Malformed { .. } => "{}" }
+            let txt_opt: Option<str> = try std.sys.Fs.read_text("$views/global.json")
+            let .Some(txt) = txt_opt else {
+                std.sys.Stdio.eprintln("Cannot read $views/global.json")
+                return 1
+            }
+            txt
         } else {
             "{\"schemaVersion\":2}"
         }
@@ -289,17 +306,24 @@ pub struct ExpRec {
     pub updated_unix: u64,
 }
 
-priv fn load_experiments(path: str) -> Vec<ExpRec> needs { std.sys.Fs } {
+pub fn load_experiments_strict(path: str) -> Result<Vec<ExpRec>, str> needs { std.sys.Fs } {
     let out: Vec<ExpRec> = Vec.new()
-    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return out }
-    if raw.is_empty() { return out }
+    let .Ok(opt_txt) = try optional_text(path) else {
+        return .Err("Failed reading experiments file: $path")
+    }
+    let .Some(txt) = opt_txt else { return .Ok(out) }
+    if txt.trim().is_empty() { return .Ok(out) }
+    if (try std.json.Value.parse(txt)).is_err() {
+        return .Err("Corrupt or truncated JSON in $path (refusing to overwrite)")
+    }
+    let raw = std.bytes.of_str(txt)
     let root = std.json.Cursor.new(raw.view_of())
-    let arr = root.field("experiments") catch { std.json.Bad { .. } => return out }
+    let arr = root.field("experiments") catch { std.json.Bad { .. } => return .Err("Missing experiments array in $path") }
     let c = arr
     loop {
-        let ne = c.next_elem() catch { std.json.Bad { .. } => break }
+        let ne = c.next_elem() catch { std.json.Bad { .. } => return .Err("Malformed experiment entry in $path") }
         let .Some(el) = ne else { break }
-        let eid = el.str_or("id", "") catch { std.json.Bad { .. } => "" }
+        let eid = el.str_or("id", "") catch { std.json.Bad { .. } => return .Err("Malformed experiment id in $path") }
         if eid.is_empty() { continue }
         let toggles = if (el.opt_field("toggles") catch { std.json.Bad { .. } => .None }) is .Some(tc) {
             cursor_str_map(tc)
@@ -339,7 +363,7 @@ priv fn load_experiments(path: str) -> Vec<ExpRec> needs { std.sys.Fs } {
             updated_unix: el.u64_or("updated_unix", 0) catch { std.json.Bad { .. } => 0 },
         })
     }
-    out
+    .Ok(out)
 }
 
 priv fn push_exp_json(mut out: std.bytes.Bytes, e: ExpRec) {
@@ -434,7 +458,13 @@ pub fn cli_exp(data_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.
     }
     let path = "$data_dir/experiments.json"
     let cmd = args[0]
-    let exps = load_experiments(path)
+    let exps = match load_experiments_strict(path) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e)
+            return 1
+        },
+    }
     let now_s = (std.time.wall_ns() / 1000000000).to_u64()
 
     if cmd == "list" {
@@ -492,7 +522,10 @@ pub fn cli_exp(data_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.
             std.sys.Stdio.eprintln("Experiment not found: $eid")
             return 1
         }
-        let _ = save_experiments(path, next)
+        if !save_experiments(path, next) {
+            std.sys.Stdio.eprintln("Failed persisting $path")
+            return 1
+        }
         let _ = try std.sys.Stdio.write_out("Deleted $eid\n")
         return 0
     }
@@ -521,9 +554,17 @@ pub fn cli_exp(data_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.
         }
         let title_s = opt_val(args, "--title", "")
         let status_s = opt_val(args, "--status", "planned")
+        let force = flag_present(args, "--force")
         let next: Vec<ExpRec> = Vec.new()
         for j in 0..exps.len() {
-            if exps[j].id != eid { next.push(exps[j].clone()) }
+            if exps[j].id == eid {
+                if !force {
+                    std.sys.Stdio.eprintln("Experiment '$eid' already exists (use `exp update` or pass --force)")
+                    return 1
+                }
+            } else {
+                next.push(exps[j].clone())
+            }
         }
         next.push(ExpRec {
             id: eid.clone(),
@@ -542,7 +583,10 @@ pub fn cli_exp(data_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.
             notes: Vec.new(),
             updated_unix: now_s,
         })
-        let _ = save_experiments(path, next)
+        if !save_experiments(path, next) {
+            std.sys.Stdio.eprintln("Failed persisting $path")
+            return 1
+        }
         let _ = try std.sys.Stdio.write_out("Added experiment $eid ($env_s) [$status_s]\n")
         return 0
     }
@@ -581,9 +625,17 @@ pub fn cli_exp(data_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.
         let title_s = opt_val(args, "--title", "")
         let budget_s = opt_val(args, "--budget", "")
         let metric_s = opt_val(args, "--metric", "")
+        let force = flag_present(args, "--force")
         let next: Vec<ExpRec> = Vec.new()
         for j in 0..exps.len() {
-            if exps[j].id != eid { next.push(exps[j].clone()) }
+            if exps[j].id == eid {
+                if !force {
+                    std.sys.Stdio.eprintln("Experiment '$eid' already exists (use `exp update` or pass --force)")
+                    return 1
+                }
+            } else {
+                next.push(exps[j].clone())
+            }
         }
         next.push(ExpRec {
             id: eid.clone(),
@@ -602,7 +654,10 @@ pub fn cli_exp(data_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.
             notes: Vec.new(),
             updated_unix: now_s,
         })
-        let _ = save_experiments(path, next)
+        if !save_experiments(path, next) {
+            std.sys.Stdio.eprintln("Failed persisting $path")
+            return 1
+        }
         let _ = try std.sys.Stdio.write_out("Branched $eid <- ${par.id} (${par.env})\n")
         return 0
     }
@@ -662,7 +717,10 @@ pub fn cli_exp(data_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.
                 next.push(exps[j].clone())
             }
         }
-        let _ = save_experiments(path, next)
+        if !save_experiments(path, next) {
+            std.sys.Stdio.eprintln("Failed persisting $path")
+            return 1
+        }
         let _ = try std.sys.Stdio.write_out("Updated $eid [$next_status]\n")
         return 0
     }
@@ -688,11 +746,24 @@ pub fn cli_report(data_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
             return 2
         }
         let ext = if src.ends_with(".json") { "json" } else { "md" }
+        let other = if ext == "json" { "md" } else { "json" }
         let dest = "$rdir/$run_key.$ext"
-        if (try std.sys.Fs.copy_file(src, dest)) is .Err(_) {
-            std.sys.Stdio.eprintln("Failed to copy $src -> $dest")
+        let .Ok(raw) = try std.sys.Fs.read(src) else {
+            std.sys.Stdio.eprintln("Failed reading $src")
             return 1
         }
+        if ext == "json" {
+            let txt = std.text.from_utf8_slice(raw.view_of()) catch { std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid UTF-8 in $src"); return 1 } }
+            if (try std.json.Value.parse(txt)).is_err() {
+                std.sys.Stdio.eprintln("Invalid JSON in $src")
+                return 1
+            }
+        }
+        if (try replace_file(dest, raw, false)).is_err() {
+            std.sys.Stdio.eprintln("Failed writing $dest")
+            return 1
+        }
+        let _ = try std.sys.Fs.remove("$rdir/$run_key.$other")
         let _ = try std.sys.Stdio.write_out("Attached report -> $dest\n")
         return 0
     }
@@ -702,6 +773,10 @@ pub fn cli_report(data_dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
             return 2
         }
         let run_key = args[1]
+        if !safe_key(run_key) {
+            std.sys.Stdio.eprintln("Invalid run key: $run_key")
+            return 2
+        }
         let paths: Vec<str> = ["$rdir/$run_key.json", "$rdir/$run_key.md"]
         for i in 0..paths.len() {
             let txt: Option<str> = try std.sys.Fs.read_text(paths[i])
@@ -1617,7 +1692,13 @@ pub fn cli_export(port: u16, token: str, data_dir: str, args: Vec<str>) -> u8 ne
         std.sys.Stdio.eprintln(e)
         return 1
     }
-    let all_exps = load_experiments("$data_dir/experiments.json")
+    let all_exps = match load_experiments_strict("$data_dir/experiments.json") {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e)
+            return 1
+        },
+    }
     let runs: Vec<RunMeta> = Vec.new()
     for i in 0..all_runs.len() {
         if env_f.is_empty() || all_runs[i].env == env_f { runs.push(all_runs[i].clone()) }
@@ -1627,7 +1708,10 @@ pub fn cli_export(port: u16, token: str, data_dir: str, args: Vec<str>) -> u8 ne
         if env_f.is_empty() || all_exps[i].env == env_f { exps.push(all_exps[i].clone()) }
     }
 
-    let _ = save_experiments("$out_dir/experiments.json", exps)
+    if !save_experiments("$out_dir/experiments.json", exps) {
+        std.sys.Stdio.eprintln("Failed writing $out_dir/experiments.json")
+        return 1
+    }
 
     // runs_summary.csv
     let csv = std.bytes.Bytes.new()
