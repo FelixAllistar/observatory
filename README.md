@@ -22,7 +22,9 @@ Observatory replaces slow browser dashboards and fragile log scripts with a **10
 | :---: | :---: |
 | ![Observatory Inspect](docs/screenshots/inspect.png) | ![Observatory Curves](docs/screenshots/curves.png) |
 
-![Observatory Constellation — Pareto Frontier & Model Lineage](docs/screenshots/constellation.png)
+| Experiment Journal — Hypothesis, Toggles, Results & Milestone Notes | Constellation — Pareto Frontier & Model Lineage |
+| :---: | :---: |
+| ![Observatory Experiment Journal](docs/screenshots/journal.png) | ![Observatory Constellation](docs/screenshots/constellation.png) |
 
 ---
 
@@ -208,11 +210,42 @@ For coding agents, install or reference [skills/puffertel/SKILL.md](skills/puffe
 
 ---
 
+## Verification & Reliability
+
+Observatory is built so data corruption, silent log truncation, and offset drift are caught at both the mathematical spec level and the compiled binary level:
+
+- **Formal State-Machine Proofs (Bend 2 + Lean 4.34.0 kernel):** `LAWS.bend` and `PROOF.bend` contain **119 constructive proofs** across six specification modules (`puf1.bend`, `mipmap.bend`, `security.bend`, `journal.bend`, `backup.bend`, `sync.bend`), independently re-checked by the proven Lean 4.34.0 BendTT kernel via `--verdict`.
+- **TigerBeetle-Style Deterministic Simulation & Model Checking (`blood_hub/verify_tests.blood`):** Uses Blood's `pkg/verify` and `std.sim.SimHost` / `SimFsFaults` to run the real production storage, compaction, deletion, backup/restore, and SSH puller code inside a deterministic simulated OS:
+  - **Exhaustive model checking & conformance (`Spec.explore` + `Spec.conform`):** Walks every reachable state of the Journal/Backup/Restore and SSH Sync state machines and asserts the real Blood implementation matches every edge.
+  - **Seeded chaos DST (`SimFsFaults` + `Env.disk_crash()`):** Injects `EIO`, `ENOSPC`, `subsector_tear`, dirty-page loss on failed `fsync`, and hard power cuts across deterministic seeds and verifies 100% survival of committed BLAKE3 store digests.
+  - **Property fuzzing & mutation gates (`verify.property` + `verify.breaks`):** Fuzzes `PUF1`, `PTJ2` single-bit flips (asserting 100% CRC32C detection), `PFS1` `[x, min, max, mean]` bounds, and path/auth validators, with mutation tests confirming deliberate safety regressions fail immediately.
+
+```bash
+# Formal proofs (Bend 2 + Lean 4.34.0 kernel)
+bend LAWS.bend --verdict
+bend PROOF.bend --verdict
+
+# Pure-Blood unit tests, exhaustive model checks, conformance, fuzzers & 100-seed DST chaos
+cd blood_hub
+blood check
+blood test --engine native
+blood test verify_tests.blood -k "DST seeded chaos" --seeds 0:100 --engine native
+
+# Observatory UI unit tests + WebAssembly build check
+cd ../rune_ui
+cargo test --locked
+cargo check --target wasm32-unknown-unknown --locked
+```
+
+---
+
 ## Repository Layout
 
 - `blood_hub/` — **100% pure Blood** single binary (`puffertel`): `PUF1` ingest, `PTJ2`/`PTZ2` CRC32C storage, BLAKE3 backup/restore, HTTP + Unix server, SSH pullers, and all CLI commands
+  - `blood_hub/verify_tests.blood` — TigerBeetle-style DST chaos simulator, `pkg/verify` exhaustive model checks, real SUT conformance, property fuzzers, and mutation gate
 - `rune_ui/` — native GPU + WebAssembly **Observatory** UI (`anomalyco/rune`)
 - `*.bend` (`puf1.bend`, `mipmap.bend`, `security.bend`, `journal.bend`, `backup.bend`, `sync.bend`, `LAWS.bend`, `PROOF.bend`) — Lean-verified Bend 2 formal protocol & state-machine specifications
+- `docs/screenshots/` — live Observatory screenshots embedded in this README
 - `ui/` — zero-build HTML/Canvas fallback web client
 - `tunnel/` — optional Cloudflare Named Tunnel config example
 - `skills/puffertel/SKILL.md` — coding-agent skill for operating Observatory via `puffertel`
